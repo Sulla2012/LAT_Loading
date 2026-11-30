@@ -22,6 +22,11 @@ AXIS_LABELS = {
     "relcal": ("Relcal", None),
     "amp": ("Amplitude", None),
 }
+# Fields that take a few fixed values (e.g. scan elevations): medians are taken
+# per value instead of in equal-count bins
+DISCRETE_FIELDS = ("el",)
+# Fewest obs at a value for its median to be plotted
+MIN_PER_VALUE = 5
 # Fixed color + marker per source so identity never depends on color alone
 SOURCE_STYLE = {
     "jupiter": ("#257de0", "o"),
@@ -71,9 +76,12 @@ def norm_cal_df(result_dict: dict, x_label: str) -> pd.DataFrame:
     return df
 
 
-def _binned_median(ax: plt.Axes, d: pd.DataFrame, nbins: int) -> None:
+def _binned_median(
+    ax: plt.Axes, d: pd.DataFrame, nbins: int, discrete: bool = False
+) -> None:
     """
-    Plot the median and 16-84% spread of norm_cal in equal-count bins of x.
+    Plot the median and 16-84% spread of norm_cal in bins of x: equal-count bins,
+    or one bin per value (rounded to an integer) for discrete fields.
 
     Parameters
     ----------
@@ -82,11 +90,22 @@ def _binned_median(ax: plt.Axes, d: pd.DataFrame, nbins: int) -> None:
     d : pd.DataFrame
         Rows of one band, see norm_cal_df.
     nbins : int
-        Number of bins; nothing is plotted with fewer than 2 * nbins obs.
+        Number of equal-count bins; nothing is plotted with fewer than 2 * nbins
+        obs. Unused if discrete.
+    discrete : bool, default False
+        One bin per rounded x value, skipping values with fewer than
+        MIN_PER_VALUE obs.
     """
-    if len(d) < 2 * nbins:
+    if discrete:
+        value = d.x.round()
+        d = d[value.map(value.value_counts()) >= MIN_PER_VALUE]
+        g = d.groupby(d.x.round())
+        label = "Median per value (16-84%)"
+    elif len(d) >= 2 * nbins:
+        g = d.groupby(pd.qcut(d.x, nbins, duplicates="drop"), observed=True)
+        label = "Binned median (16-84%)"
+    else:
         return
-    g = d.groupby(pd.qcut(d.x, nbins, duplicates="drop"), observed=True)
     xm, med = g.x.median(), g.norm_cal.median()
     lo, hi = g.norm_cal.quantile(0.16), g.norm_cal.quantile(0.84)
     ax.errorbar(
@@ -98,7 +117,7 @@ def _binned_median(ax: plt.Axes, d: pd.DataFrame, nbins: int) -> None:
         ms=5,
         lw=1.5,
         capsize=2,
-        label="Binned median (16-84%)",
+        label=label,
         zorder=3,
     )
 
@@ -136,6 +155,7 @@ def plot_norm_cal(
     x_label: str = "pwv",
     bands: tuple[str, ...] = PLOT_BANDS,
     nbins: int = 8,
+    discrete: bool | None = None,
     outdir: str | Path | None = None,
 ) -> plt.Figure:
     """
@@ -155,6 +175,9 @@ def plot_norm_cal(
         Bands to plot, one panel each on a 2 column grid.
     nbins : int, default 8
         Number of equal-count bins for the binned median.
+    discrete : bool | None, default None
+        Take the median per (rounded) x value instead of in equal-count bins.
+        Defaults to whether x_label is in DISCRETE_FIELDS.
     outdir : str | Path | None, default None
         If given, save norm_cal_vs_<x_label>.png and .pdf there.
 
@@ -167,6 +190,8 @@ def plot_norm_cal(
     x_name, x_unit = AXIS_LABELS.get(x_label, (x_label, None))
     is_time = x_label == "time"
     fit_unit = "day" if is_time else x_unit
+    if discrete is None:
+        discrete = x_label in DISCRETE_FIELDS
 
     nrows = -(-len(bands) // 2)
     fig, axes = plt.subplots(
@@ -196,7 +221,7 @@ def plot_norm_cal(
                     label=src.capitalize(),
                     zorder=2,
                 )
-        _binned_median(ax, d, nbins)
+        _binned_median(ax, d, nbins, discrete)
         if len(d) > 2:
             ax.text(
                 0.98,
