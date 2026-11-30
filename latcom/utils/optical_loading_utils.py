@@ -1,16 +1,22 @@
 """Helpers for optical_loading.py."""
 
+import datetime as dt
 from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 import sotodlib.io.load_book as lb
 from sotodlib import core
-from sotodlib.io import hkdb
 
 from latcom.utils.common import DATA_DIR, pwv_interp
 
 HKDB_CFG = DATA_DIR / "hkdb-lat.cfg"
+# 1-min median-binned OT thermometry, one npz (t, v) per alias per UTC day; built by
+# the lat_cryo project (scripts/build_ot_cache.py). Aliases: <ot>_2 = tauhk FPB RTD
+# (ASO, from 2026-02-18), <ot>_ls372 = LS372 OT channel (2024 to 2025-09-25).
+OT_CACHE_DIR = Path("/global/cfs/cdirs/sobs/users/jorlo/lat_cryo/ot_cache")
+# tauHK introduces spikes to >1 K, not physical; readings above this are cut.
+FPA_TEMP_MAX = 0.3
 
 # Dict that tracks UXM measurements. Low is the low freq channel, high is the high
 UXM_dict = {
@@ -77,10 +83,43 @@ therm_dict = {
 }
 
 
+def load_cached_temps(alias: str, start: float, stop: float) -> np.ndarray:
+    """
+    Read 1-min binned temperatures for one alias from the OT thermometry cache.
+
+    Parameters
+    ----------
+    alias : str
+        Cache alias, e.g. ``"i1_2"`` or ``"i1_ls372"``.
+    start : float
+        Start unix time.
+    stop : float
+        Stop unix time.
+
+    Returns
+    -------
+    temps : np.ndarray
+        Binned temperatures [K] with bin centres in ``[start, stop)``; empty if
+        the alias or days are not cached.
+    """
+    day0 = dt.datetime.fromtimestamp(start, dt.timezone.utc).date()
+    ndays = (dt.datetime.fromtimestamp(stop, dt.timezone.utc).date() - day0).days + 1
+    temps = []
+    for d in range(ndays):
+        path = OT_CACHE_DIR / f"{alias}_60s" / f"{day0 + dt.timedelta(d):%Y%m%d}.npz"
+        if path.exists():
+            with np.load(path) as f:
+                temps.append(f["v"][(f["t"] >= start) & (f["t"] < stop)])
+    return np.concatenate(temps) if temps else np.empty(0)
+
+
 def get_fpa_temps(obs_list: list[OrderedDict]) -> np.ndarray:
     """
-    Function that gets UFM temp for obs.
-    Gets the UFM therm for each OT from level 3 housekeeping.
+    Function that gets the focal plane temp for each obs from the OT cache.
+
+    Uses the tauhk FPB RTD (``<ot>_2``) and falls back to the pre-ASO LS372 OT
+    channel (``<ot>_ls372``) when it has no data. Obs with no cached data (not
+    yet cached, or between 2025-09-26 and 2026-02-17) get NaN.
 
     Parameters
     ----------
@@ -90,22 +129,18 @@ def get_fpa_temps(obs_list: list[OrderedDict]) -> np.ndarray:
     Returns
     -------
     fpa_temps : np.ndarray
-       Temperature for each obs
+       Mean temperature [K] for each obs
     """
-    fpa_temps = np.zeros((len(obs_list),))
-    cfg = hkdb.HkConfig.from_yaml(str(HKDB_CFG))
+    fpa_temps = np.full(len(obs_list), np.nan)
     for o, obs in enumerate(obs_list):
-        field = therm_dict[obs["tube_slot"]]
-        lspec = hkdb.LoadSpec(
-            cfg=cfg, start=obs["start_time"], end=obs["stop_time"], fields=[field]
-        )
-        result = hkdb.load_hk(lspec, show_pb=False)
-        try:
-            # tauHK introduces these weird spikes to >1K, not physical. Cut them
-            temps = result.data[field][1]
-            fpa_temps[o] = np.mean(temps[temps < 0.3])
-        except KeyError:
-            fpa_temps[o] = np.nan
+        for therm in ("2", "ls372"):
+            temps = load_cached_temps(
+                f"{obs['tube_slot']}_{therm}", obs["start_time"], obs["stop_time"]
+            )
+            temps = temps[temps < FPA_TEMP_MAX]
+            if temps.size:
+                fpa_temps[o] = temps.mean()
+                break
     return fpa_temps
 
 
