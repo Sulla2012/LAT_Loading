@@ -776,6 +776,7 @@ def null_test(
     times: np.ndarray,
     sources: np.ndarray | None = None,
     nboot: int = 2000,
+    nperm: int = 2000,
     gap: float = 600.0,
     seed: int = 0,
 ) -> dict[str, float]:
@@ -786,7 +787,9 @@ def null_test(
     block bootstrap over planet passes (see group_passes): passes are resampled
     with replacement, keeping all obs of a pass together, since UFMs observing
     the same pass share its PWV, elevation, planet model and pointing. Spearman's
-    rank correlation over all obs is a robustness check against outliers.
+    rank correlation is a robustness check against outliers; its p value is
+    likewise pass-aware, from a permutation test that shuffles the pass-mean x
+    among passes (so the obs of a pass always move together).
 
     Parameters
     ----------
@@ -801,17 +804,20 @@ def null_test(
         if None.
     nboot : int, default 2000
         Number of bootstrap resamples.
+    nperm : int, default 2000
+        Number of pass permutations for the Spearman p value.
     gap : float, default 600.0
         Pass grouping gap in seconds, see group_passes.
     seed : int, default 0
-        Seed of the bootstrap random generator.
+        Seed of the bootstrap and permutation random generator.
 
     Returns
     -------
     result : dict[str, float]
         n (obs), npass (passes), slope, slope_err (block bootstrap), z
         (slope / slope_err), effect (slope times the 16-84% range of x, i.e. the
-        change in y across the typical range of x), spearman_rho and spearman_p.
+        change in y across the typical range of x), spearman_rho (of y vs the
+        pass-mean x) and spearman_p (two-sided, from the pass permutations).
         Obs with non-finite x or y are dropped first.
     """
     x, y, times = (np.asarray(a, dtype=float) for a in (x, y, times))
@@ -830,7 +836,15 @@ def null_test(
         for idx in [np.concatenate([members[p] for p in draw])]
     ]
     slope_err = float(np.std(boot))
-    rho, p = stats.spearmanr(x, y)
+
+    # Spearman vs the pass-mean x, with the null from shuffling it among passes
+    xbar = np.array([x[m].mean() for m in members])
+    rho = stats.spearmanr(xbar[passes], y)[0]
+    perm = [
+        stats.spearmanr(xbar[rng.permutation(len(members))][passes], y)[0]
+        for _ in range(nperm)
+    ]
+    p = (1 + np.sum(np.abs(perm) >= abs(rho))) / (1 + nperm)
     return {
         "n": len(x),
         "npass": len(members),
