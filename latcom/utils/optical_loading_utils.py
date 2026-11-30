@@ -8,7 +8,7 @@ import numpy as np
 import sotodlib.io.load_book as lb
 from sotodlib import core
 
-from latcom.utils.common import DATA_DIR, pwv_interp
+from latcom.utils.common import DATA_DIR, get_obs_pwv
 
 HKDB_CFG = DATA_DIR / "hkdb-lat.cfg"
 # 1-min median-binned OT thermometry, one npz (t, v) per alias per UTC day; built by
@@ -207,7 +207,7 @@ def get_all_iv_data(obs_list: list[OrderedDict], ctx_path: str | Path) -> dict |
     ufm = obs_list[0]["stream_ids_list"].split("_")[-1]
     print("Starting ", ufm)
 
-    pwv = pwv_interp()
+    pwv = get_obs_pwv(obs["obs_id"] for obs in obs_list)
     ctx = core.Context(str(ctx_path))
     iv_dict = {
         key: [] for key in ("psats", "bgmaps", "obs_ids", "pwvs", "ufm_temps", "els")
@@ -224,7 +224,7 @@ def get_all_iv_data(obs_list: list[OrderedDict], ctx_path: str | Path) -> dict |
         iv_dict["psats"].append(meta.iv["p_sat"])
         iv_dict["bgmaps"].append(meta.iv["bgmap"][...])
         iv_dict["obs_ids"].append(obs["obs_id"])
-        iv_dict["pwvs"].append(float(pwv((obs["start_time"] + obs["stop_time"]) / 2)))
+        iv_dict["pwvs"].append(pwv[obs["obs_id"]])
         iv_dict["ufm_temps"].append(float(get_fpa_temps(obs_list[i : i + 1])[0]))
         iv_dict["els"].append(meta.obs_info.el_center)
 
