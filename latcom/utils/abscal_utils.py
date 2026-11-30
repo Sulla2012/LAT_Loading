@@ -16,6 +16,7 @@ import sotodlib.io.metadata as io_meta
 from astropy import constants as consts
 from astropy.table import Table
 from astropy.time import Time
+from scipy import stats
 from sotodlib import core
 from sotodlib.core.metadata.loader import LoaderError
 
@@ -717,3 +718,126 @@ def normalize_abscals(
                 )
             entry["norm_cal"] = np.asarray(entry["cal"], dtype=float) / ref
     return result_dict
+
+
+################################################################
+# Null tests                                                   #
+################################################################
+
+
+def group_passes(times: np.ndarray, gap: float = 600.0) -> np.ndarray:
+    """
+    Label the planet pass each obs belongs to: obs (of any UFM) starting within
+    ``gap`` seconds of the previous one are the same pass.
+
+    Parameters
+    ----------
+    times : np.ndarray
+        Obs start times (unix seconds).
+    gap : float, default 600.0
+        Largest gap in seconds between consecutive obs of one pass.
+
+    Returns
+    -------
+    labels : np.ndarray
+        Integer pass label per obs, in the order of ``times``.
+    """
+    times = np.asarray(times, dtype=float)
+    order = np.argsort(times)
+    labels = np.empty(len(times), dtype=int)
+    labels[order] = np.cumsum(np.r_[True, np.diff(times[order]) > gap]) - 1
+    return labels
+
+
+def _slope(x: np.ndarray, y: np.ndarray, offsets: np.ndarray) -> float:
+    """
+    Least squares slope of y vs x with one free offset per column of ``offsets``.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Independent variable.
+    y : np.ndarray
+        Dependent variable.
+    offsets : np.ndarray
+        (n, k) one-hot matrix of the group (e.g. source) of each point.
+
+    Returns
+    -------
+    slope : float
+        Fitted slope.
+    """
+    return np.linalg.lstsq(np.column_stack([x, offsets]), y, rcond=None)[0][0]
+
+
+def null_test(
+    x: np.ndarray,
+    y: np.ndarray,
+    times: np.ndarray,
+    sources: np.ndarray | None = None,
+    nboot: int = 2000,
+    gap: float = 600.0,
+    seed: int = 0,
+) -> dict[str, float]:
+    """
+    Test y (e.g. norm_cal) for a linear trend with x (e.g. pwv).
+
+    The slope is fit with a free offset per source, and its error comes from a
+    block bootstrap over planet passes (see group_passes): passes are resampled
+    with replacement, keeping all obs of a pass together, since UFMs observing
+    the same pass share its PWV, elevation, planet model and pointing. Spearman's
+    rank correlation over all obs is a robustness check against outliers.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Variable tested against, one value per obs.
+    y : np.ndarray
+        Values tested for a trend, one per obs.
+    times : np.ndarray
+        Obs start times (unix seconds), used to group obs into passes.
+    sources : np.ndarray | None, default None
+        Source (planet) of each obs; each gets its own offset. One common offset
+        if None.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    gap : float, default 600.0
+        Pass grouping gap in seconds, see group_passes.
+    seed : int, default 0
+        Seed of the bootstrap random generator.
+
+    Returns
+    -------
+    result : dict[str, float]
+        n (obs), npass (passes), slope, slope_err (block bootstrap), z
+        (slope / slope_err), effect (slope times the 16-84% range of x, i.e. the
+        change in y across the typical range of x), spearman_rho and spearman_p.
+        Obs with non-finite x or y are dropped first.
+    """
+    x, y, times = (np.asarray(a, dtype=float) for a in (x, y, times))
+    sources = np.zeros(len(x)) if sources is None else np.asarray(sources)
+    good = np.isfinite(x) & np.isfinite(y) & np.isfinite(times)
+    x, y, times, sources = x[good], y[good], times[good], sources[good]
+    offsets = pd.get_dummies(sources, dtype=float).to_numpy()
+    slope = _slope(x, y, offsets)
+
+    passes = group_passes(times, gap)
+    members = [np.flatnonzero(passes == p) for p in range(passes.max() + 1)]
+    rng = np.random.default_rng(seed)
+    boot = [
+        _slope(x[idx], y[idx], offsets[idx])
+        for draw in rng.integers(len(members), size=(nboot, len(members)))
+        for idx in [np.concatenate([members[p] for p in draw])]
+    ]
+    slope_err = float(np.std(boot))
+    rho, p = stats.spearmanr(x, y)
+    return {
+        "n": len(x),
+        "npass": len(members),
+        "slope": float(slope),
+        "slope_err": slope_err,
+        "z": slope / slope_err,
+        "effect": slope * float(np.diff(np.percentile(x, [16, 84]))[0]),
+        "spearman_rho": float(rho),
+        "spearman_p": float(p),
+    }
