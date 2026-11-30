@@ -7,8 +7,20 @@ from functools import partial
 
 from sotodlib import core
 
-from latcom.utils.common import CTX_DIR, REPO_DIR, add_time_args, save_pickle
+from latcom.utils.common import (
+    CTX_DIR,
+    REPO_DIR,
+    add_time_args,
+    ot_from_ufm,
+    save_pickle,
+)
 from latcom.utils.optical_loading_utils import UXM_dict, get_all_iv_data
+
+# OTs whose UFMs are skipped: both i1 100 mK RTDs have read open (~900 K) since
+# March 2026, so get_fpa_temps is NaN and no Lopt can be computed.
+SKIP_OTS = ("i1",)
+# Number of obs per UFM processed with --debug.
+DEBUG_NOBS = 2
 
 
 def _make_parser() -> ap.ArgumentParser:
@@ -33,21 +45,32 @@ def _make_parser() -> ap.ArgumentParser:
         default=str(REPO_DIR / "ivs"),
         help="Directory to save results to",
     )
-    add_time_args(parser, start="2026-06-01", end="2026-07-01")
+    add_time_args(parser, start="2026-06-01", end="2026-12-01")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=f"Quick test: {DEBUG_NOBS} obs per UFM, saved under <outdir>/debug",
+    )
     return parser
 
 
 def main() -> None:
     """Collect IV data for every UFM with UXM measurements and save one file per UFM."""
     args = _make_parser().parse_args()
+    if args.debug:
+        args.outdir = os.path.join(args.outdir, "debug")
 
     ctx = core.Context(args.ctx)
-    ufms = [ufm for ufm, value in UXM_dict["low"].items() if value is not None]
+    ufms = [
+        ufm
+        for ufm, value in UXM_dict["low"].items()
+        if value is not None and ot_from_ufm(ufm) not in SKIP_OTS
+    ]
     obs_lists = [
         ctx.obsdb.query(
             f"{args.end.timestamp()} > timestamp and timestamp > {args.start.timestamp()}"
             f" and type=='oper' and subtype=='iv' and stream_ids_list == 'ufm_{ufm}'"
-        )
+        )[: DEBUG_NOBS if args.debug else None]
         for ufm in ufms
     ]
 
