@@ -4,6 +4,7 @@ from abscal_utils so that module, imported by LAT_beams/make_abscal.py, does not
 need matplotlib.
 """
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -225,7 +226,9 @@ def plot_norm_cal(
 
 
 def plot_planet_abscals(
-    table: pd.DataFrame, outdir: str | Path | None = None
+    table: pd.DataFrame,
+    freqs: Iterable[str] | None = None,
+    outdir: str | Path | None = None,
 ) -> plt.Figure:
     """
     Plot the per band, per planet norm_cal with block bootstrap errors, and the
@@ -235,6 +238,8 @@ def plot_planet_abscals(
     ----------
     table : pd.DataFrame
         Per band and planet norm_cals, see abscal_utils.planet_abscals.
+    freqs : Iterable[str] | None, default None
+        Bands to plot, e.g. PLOT_BANDS to leave out LF; all bands in table if None.
     outdir : str | Path | None, default None
         If given, save planet_abscals.png and .pdf there.
 
@@ -243,6 +248,8 @@ def plot_planet_abscals(
     fig : plt.Figure
         The figure.
     """
+    if freqs is not None:
+        table = table[table.index.get_level_values("band").isin(list(freqs))]
     bands = [b for b in BANDS if b in table.index.get_level_values("band")]
     sources = [s for s in SOURCE_STYLE if s in table.index.get_level_values("source")]
     # x of each (band, source): planets in a band spread 0.2 apart around its tick
