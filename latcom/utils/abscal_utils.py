@@ -634,3 +634,68 @@ def make_db(
             filename=Path(h5_path).name,
         )
     return db
+
+
+def read_db_cals(
+    db_path: str | Path,
+) -> dict[tuple[float, float], dict[str, float]]:
+    """
+    Read the abscal_rj of every UFM and band in each epoch of an abscal ManifestDb.
+
+    Parameters
+    ----------
+    db_path : str | Path
+        Path to the abscals.sqlite written by make_abscal (see make_db); the h5
+        files it indexes are read from the same directory.
+
+    Returns
+    -------
+    db_cals : dict[tuple[float, float], dict[str, float]]
+        Epoch [start, stop) unix times -> abscal_rj keyed by "<freq>_<ufm>".
+    """
+    db_path = Path(db_path)
+    db_cals = {}
+    for entry in core.metadata.ManifestDb(str(db_path)).inspect():
+        rs = io_meta.read_dataset(
+            str(db_path.parent / entry["filename"]), entry["dataset"]
+        )
+        db_cals[tuple(entry["obs:timestamp"])] = {
+            f"{freq}_{ufm}": cal
+            for ufm, freq, cal in zip(
+                rs["dets:wafer.array"], rs["dets:wafer.bandpass"], rs["abscal_rj"]
+            )
+        }
+    return db_cals
+
+
+def normalize_abscal(
+    result_dict: dict, db_cals: dict[tuple[float, float], dict[str, float]]
+) -> dict:
+    """
+    Normalize each per obs abscal by the database abscal of its UFM and band in
+    the epoch the obs falls in. Adds a "norm_cal" field to result_dict in place.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Dictionary of per obs results by [ufm][freq], see make_results_dict.
+    db_cals : dict[tuple[float, float], dict[str, float]]
+        Epoch [start, stop) unix times -> database abscal keyed by "<freq>_<ufm>",
+        see read_db_cals.
+
+    Returns
+    -------
+    result_dict : dict
+        The input dictionary, with "norm_cal" added to every [ufm][freq]; NaN for
+        obs outside all epochs or without a database abscal.
+    """
+    for ufm, freqs in result_dict.items():
+        for freq, entry in freqs.items():
+            times = np.asarray(entry["time"], dtype=float)
+            ref = np.full(times.shape, np.nan)
+            for (start, stop), cals in db_cals.items():
+                ref[(times >= start) & (times < stop)] = cals.get(
+                    f"{freq}_{ufm}", np.nan
+                )
+            entry["norm_cal"] = np.asarray(entry["cal"], dtype=float) / ref
+    return result_dict
