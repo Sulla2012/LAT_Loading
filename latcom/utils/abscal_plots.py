@@ -10,7 +10,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from latcom.utils.abscal_utils import fold_elevation, null_test
+from latcom.utils.abscal_utils import compare_planets, norm_cal_df, null_test
+from latcom.utils.common import BANDS
 
 # MF/UHF bands; LF (f030/f040) has too few obs for a per band plot
 PLOT_BANDS = ("f090", "f150", "f220", "f280")
@@ -33,47 +34,6 @@ SOURCE_STYLE = {
     "mars": ("#f47230", "s"),
     "uranus": ("#00b894", "^"),
 }
-
-
-def norm_cal_df(result_dict: dict, x_label: str) -> pd.DataFrame:
-    """
-    Flatten the norm_cal of a result_dict and one per obs field into a dataframe.
-
-    Parameters
-    ----------
-    result_dict : dict
-        Results by [ufm][freq] with norm_cal, see abscal_utils.normalize_abscals.
-    x_label : str
-        Per obs field to pair with norm_cal, e.g. "pwv", "el" or "time".
-
-    Returns
-    -------
-    df : pd.DataFrame
-        One row per obs with finite x and norm_cal, with columns band, ufm,
-        source (lower case), time, x (over-the-top elevations folded, datetimes
-        for "time"), x_fit (numeric x for fits; days since the first obs for
-        "time") and norm_cal.
-    """
-    df = pd.DataFrame(
-        [
-            (freq, ufm, src, t, x, y)
-            for ufm, freqs in result_dict.items()
-            for freq, entry in freqs.items()
-            for src, t, x, y in zip(
-                entry["source"], entry["time"], entry[x_label], entry["norm_cal"]
-            )
-        ],
-        columns=["band", "ufm", "source", "time", "x", "norm_cal"],
-    ).dropna(subset=["x", "norm_cal"])
-    df["source"] = df.source.str.lower()
-    if x_label == "el":
-        # Results pickles made before make_results_dict folded elevations need it
-        df["x"] = df.x.map(fold_elevation)
-    df["x_fit"] = df.x
-    if x_label == "time":
-        df["x_fit"] = (df.x - df.x.min()) / 86400
-        df["x"] = pd.to_datetime(df.x, unit="s", utc=True)
-    return df
 
 
 def _binned_median(
@@ -260,12 +220,106 @@ def plot_norm_cal(
         frameon=False,
     )
     fig.suptitle(f"Normalized abscal vs {x_name}")
-
-    if outdir is not None:
-        outdir = Path(outdir)
-        outdir.mkdir(parents=True, exist_ok=True)
-        for ext in ("png", "pdf"):
-            fig.savefig(
-                outdir / f"norm_cal_vs_{x_label}.{ext}", dpi=300, bbox_inches="tight"
-            )
+    _save(fig, outdir, f"norm_cal_vs_{x_label}")
     return fig
+
+
+def plot_planet_abscals(
+    table: pd.DataFrame, outdir: str | Path | None = None
+) -> plt.Figure:
+    """
+    Plot the per band, per planet norm_cal with block bootstrap errors, and the
+    planet differences in each band.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Per band and planet norm_cals, see abscal_utils.planet_abscals.
+    outdir : str | Path | None, default None
+        If given, save planet_abscals.png and .pdf there.
+
+    Returns
+    -------
+    fig : plt.Figure
+        The figure.
+    """
+    bands = [b for b in BANDS if b in table.index.get_level_values("band")]
+    sources = [s for s in SOURCE_STYLE if s in table.index.get_level_values("source")]
+    # x of each (band, source): planets in a band spread 0.2 apart around its tick
+    xpos = {}
+    for i, band in enumerate(bands):
+        present = [s for s in sources if (band, s) in table.index]
+        xpos |= {
+            (band, s): i + 0.2 * (j - (len(present) - 1) / 2)
+            for j, s in enumerate(present)
+        }
+    diffs = compare_planets(table)
+
+    fig, ax = plt.subplots(figsize=(11, 5), constrained_layout=True)
+    ax.axhline(1, color="0.6", lw=1, ls="--", zorder=1)
+    for src in sources:
+        color, marker = SOURCE_STYLE[src]
+        t = table.xs(src, level="source", drop_level=False)
+        ax.errorbar(
+            [xpos[key] for key in t.index],
+            t.value,
+            yerr=t.err,
+            fmt=marker,
+            color=color,
+            ms=8,
+            capsize=3,
+            label=src.capitalize(),
+            zorder=2,
+        )
+    for i, band in enumerate(bands):
+        lines = [
+            f"{r.a[:1].upper()}-{r.b[:1].upper()} = {100 * r.diff:+.1f}"
+            f" ± {100 * r.err:.1f}% ({r.z:+.1f}σ)"
+            for r in diffs[(diffs.band == band) & diffs.z.notna()].itertuples()
+        ]
+        npass = ", ".join(
+            f"{s[:1].upper()}: {table.npass[band, s]}"
+            for s in sources
+            if (band, s) in table.index
+        )
+        ax.annotate(
+            "\n".join([*lines, f"passes {npass}"]),
+            (i, 1),
+            xycoords=("data", "axes fraction"),
+            xytext=(0, -4),
+            textcoords="offset points",
+            ha="center",
+            va="top",
+            fontsize=8,
+        )
+    ax.set_xticks(np.arange(len(bands)), bands)
+    ax.set_xlim(-0.5, len(bands) - 0.5)
+    lo, hi = (table.value - table.err).min(), (table.value + table.err).max()
+    ax.set_ylim(lo - 0.02, hi + 0.06)
+    ax.set_ylabel("Median abscal / epoch db abscal")
+    ax.grid(axis="y", alpha=0.3, lw=0.5)
+    fig.legend(loc="outside lower center", ncol=len(sources), frameon=False)
+    ax.set_title("Per planet abscal (errors: block bootstrap over passes)")
+    _save(fig, outdir, "planet_abscals")
+    return fig
+
+
+def _save(fig: plt.Figure, outdir: str | Path | None, name: str) -> None:
+    """
+    Save a figure as png and pdf.
+
+    Parameters
+    ----------
+    fig : plt.Figure
+        Figure to save.
+    outdir : str | Path | None
+        Output directory, created if needed; nothing is saved if None.
+    name : str
+        File name without extension.
+    """
+    if outdir is None:
+        return
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    for ext in ("png", "pdf"):
+        fig.savefig(outdir / f"{name}.{ext}", dpi=300, bbox_inches="tight")

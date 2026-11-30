@@ -4,7 +4,7 @@ and to collate them into the abscal ManifestDb.
 """
 
 import warnings
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cache
 from pathlib import Path
 
@@ -749,6 +749,88 @@ def group_passes(times: np.ndarray, gap: float = 600.0) -> np.ndarray:
     return labels
 
 
+def norm_cal_df(result_dict: dict, x_label: str | None = None) -> pd.DataFrame:
+    """
+    Flatten the norm_cal of a result_dict, optionally with one per obs field.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see normalize_abscals.
+    x_label : str | None, default None
+        Per obs field to pair with norm_cal, e.g. "pwv", "el" or "time".
+
+    Returns
+    -------
+    df : pd.DataFrame
+        One row per obs with finite norm_cal (and x), with columns band, ufm,
+        source (lower case), time and norm_cal, plus with x_label: x (over-the-top
+        elevations folded, datetimes for "time") and x_fit (numeric x for fits;
+        days since the first obs for "time").
+    """
+    df = pd.DataFrame(
+        [
+            (freq, ufm, src, t, x, y)
+            for ufm, freqs in result_dict.items()
+            for freq, entry in freqs.items()
+            for src, t, x, y in zip(
+                entry["source"],
+                entry["time"],
+                entry[x_label] if x_label else entry["time"],
+                entry["norm_cal"],
+            )
+        ],
+        columns=["band", "ufm", "source", "time", "x", "norm_cal"],
+    ).dropna(subset=["x", "norm_cal"])
+    df["source"] = df.source.str.lower()
+    if x_label is None:
+        return df.drop(columns="x")
+    if x_label == "el":
+        # Results pickles made before make_results_dict folded elevations need it
+        df["x"] = df.x.map(fold_elevation)
+    df["x_fit"] = df.x
+    if x_label == "time":
+        df["x_fit"] = (df.x - df.x.min()) / 86400
+        df["x"] = pd.to_datetime(df.x, unit="s", utc=True)
+    return df
+
+
+def block_bootstrap(
+    statistic: Callable[[np.ndarray], float],
+    passes: np.ndarray,
+    nboot: int = 2000,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """
+    Block bootstrap a statistic over planet passes: passes are drawn with
+    replacement and all obs of a drawn pass are kept together.
+
+    Parameters
+    ----------
+    statistic : Callable[[np.ndarray], float]
+        Statistic of the obs at the given indices.
+    passes : np.ndarray
+        Pass label of each obs, see group_passes.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    rng : np.random.Generator | None, default None
+        Random generator; seeded with 0 if None.
+
+    Returns
+    -------
+    boot : np.ndarray
+        The statistic of each resample.
+    """
+    rng = np.random.default_rng(0) if rng is None else rng
+    members = [np.flatnonzero(passes == p) for p in np.unique(passes)]
+    return np.array(
+        [
+            statistic(np.concatenate([members[p] for p in draw]))
+            for draw in rng.integers(len(members), size=(nboot, len(members)))
+        ]
+    )
+
+
 def _slope(x: np.ndarray, y: np.ndarray, offsets: np.ndarray) -> float:
     """
     Least squares slope of y vs x with one free offset per column of ``offsets``.
@@ -828,26 +910,24 @@ def null_test(
     slope = _slope(x, y, offsets)
 
     passes = group_passes(times, gap)
-    members = [np.flatnonzero(passes == p) for p in range(passes.max() + 1)]
     rng = np.random.default_rng(seed)
-    boot = [
-        _slope(x[idx], y[idx], offsets[idx])
-        for draw in rng.integers(len(members), size=(nboot, len(members)))
-        for idx in [np.concatenate([members[p] for p in draw])]
-    ]
+    boot = block_bootstrap(
+        lambda idx: _slope(x[idx], y[idx], offsets[idx]), passes, nboot, rng
+    )
     slope_err = float(np.std(boot))
 
     # Spearman vs the pass-mean x, with the null from shuffling it among passes
-    xbar = np.array([x[m].mean() for m in members])
+    npass = passes.max() + 1
+    xbar = np.bincount(passes, weights=x) / np.bincount(passes)
     rho = stats.spearmanr(xbar[passes], y)[0]
     perm = [
-        stats.spearmanr(xbar[rng.permutation(len(members))][passes], y)[0]
+        stats.spearmanr(xbar[rng.permutation(npass)][passes], y)[0]
         for _ in range(nperm)
     ]
     p = (1 + np.sum(np.abs(perm) >= abs(rho))) / (1 + nperm)
     return {
         "n": len(x),
-        "npass": len(members),
+        "npass": int(npass),
         "slope": float(slope),
         "slope_err": slope_err,
         "z": slope / slope_err,
@@ -855,3 +935,82 @@ def null_test(
         "spearman_rho": float(rho),
         "spearman_p": float(p),
     }
+
+
+def planet_abscals(
+    result_dict: dict,
+    statistic: Callable[[np.ndarray], float] = np.median,
+    nboot: int = 2000,
+    min_passes: int = 5,
+    gap: float = 600.0,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """
+    Summarize norm_cal per band and planet, with block bootstrap errors.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see normalize_abscals.
+    statistic : Callable[[np.ndarray], float], default np.median
+        Central value of the norm_cals of one band and planet.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    min_passes : int, default 5
+        Fewest passes for a bootstrap error; err is NaN below this, since the
+        resamples of a few passes underestimate the spread (zero for one pass).
+    gap : float, default 600.0
+        Pass grouping gap in seconds, see group_passes.
+    seed : int, default 0
+        Seed of the bootstrap random generator.
+
+    Returns
+    -------
+    table : pd.DataFrame
+        Indexed by (band, source), with columns n (obs), npass (passes), value
+        (statistic of norm_cal) and err (its block bootstrap std over passes).
+    """
+    rng = np.random.default_rng(seed)
+    rows = {}
+    for (band, source), d in norm_cal_df(result_dict).groupby(["band", "source"]):
+        y = d.norm_cal.to_numpy()
+        passes = group_passes(d.time.to_numpy(), gap)
+        npass = int(passes.max() + 1)
+        boot = block_bootstrap(lambda idx, y=y: statistic(y[idx]), passes, nboot, rng)
+        rows[band, source] = {
+            "n": len(y),
+            "npass": npass,
+            "value": float(statistic(y)),
+            "err": float(np.std(boot)) if npass >= min_passes else np.nan,
+        }
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis(["band", "source"])
+
+
+def compare_planets(table: pd.DataFrame) -> pd.DataFrame:
+    """
+    Difference of the per planet norm_cals for each pair of planets in a band.
+
+    Different planets are observed in separate passes, so their errors are
+    independent and add in quadrature.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Per band and planet norm_cals, see planet_abscals.
+
+    Returns
+    -------
+    diffs : pd.DataFrame
+        One row per band and planet pair (a, b), with columns band, a, b, diff
+        (value of a - value of b), err and z (diff / err); err and z are NaN if
+        either planet has too few passes for an error.
+    """
+    rows = []
+    for band, t in table.groupby(level="band"):
+        t = t.droplevel("band")
+        for i, a in enumerate(t.index):
+            for b in t.index[i + 1 :]:
+                diff = t.value[a] - t.value[b]
+                err = np.hypot(t.err[a], t.err[b])
+                rows.append((band, a, b, diff, err, diff / err))
+    return pd.DataFrame(rows, columns=["band", "a", "b", "diff", "err", "z"])
