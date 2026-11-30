@@ -270,6 +270,24 @@ def load_atmosphere_eff(path: str | Path = DATA_DIR / "atmosphere_eff.pk") -> di
         return pk.load(f)
 
 
+def fold_elevation(el: float) -> float:
+    """
+    Convert an over-the-top elevation (recorded as el > 90) to the equivalent
+    elevation above the horizon.
+
+    Parameters
+    ----------
+    el : float
+        Elevation in degrees.
+
+    Returns
+    -------
+    el : float
+        180 - el if el > 90, else el (NaN is passed through).
+    """
+    return 180 - el if el > 90 else el
+
+
 def get_single_abscal(
     amp: float,
     planet: str,
@@ -334,8 +352,7 @@ def get_single_abscal(
     if atmosphere_eff is None:
         atmosphere_eff = load_atmosphere_eff()
 
-    if el_obs > 90:
-        el_obs = 180 - el_obs
+    el_obs = fold_elevation(el_obs)
     try:
         obs_key_el = next(
             el for el in atmosphere_eff["LF"]["LF_1"] if np.abs(int(el) - el_obs) < 2.5
@@ -422,7 +439,7 @@ def make_results_dict(
 ) -> dict:
     """
     Collate the per map abscals written by make_abscal and organize them
-    by [ufm][freq].
+    by [ufm][freq]. Over-the-top elevations are folded, see fold_elevation.
 
     Parameters
     ----------
@@ -447,6 +464,7 @@ def make_results_dict(
         entry = result_dict[ufm][freq]
         for field, col in PEROBS_FIELDS.items():
             entry[field].append(getattr(row, col))
+        entry["el"][-1] = fold_elevation(entry["el"][-1])
         entry["time"].append(float(row.obs_id.split("_")[1]))
     return result_dict
 
@@ -668,7 +686,7 @@ def read_db_cals(
     return db_cals
 
 
-def normalize_abscal(
+def normalize_abscals(
     result_dict: dict, db_cals: dict[tuple[float, float], dict[str, float]]
 ) -> dict:
     """
