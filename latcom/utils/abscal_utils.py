@@ -51,6 +51,7 @@ PEROBS_FIELDS = {
     "obs": "obs_id",
     "source": "source",
     "amp": "amp",
+    "fit_amp": "fit_amp",
     "cal": "abscal",
     "raw_cal": "raw_abscal",
     "cal_cmb": "abscal_cmb",
@@ -64,7 +65,7 @@ PEROBS_FIELDS = {
 }
 RESULT_FIELDS = (*PEROBS_FIELDS, "time")
 # abscal_perobs columns filled with NaN when make_abscal didn't save them
-OPTIONAL_PEROBS = ("solid_angle", "el", "pwv")
+OPTIONAL_PEROBS = ("solid_angle", "el", "pwv", "fit_amp")
 # Abscal columns of the per obs results dataframe
 CAL_COLS = ("cals", "raw_cals", "cals_cmb", "raw_cals_cmb")
 
@@ -767,7 +768,21 @@ def norm_cal_df(result_dict: dict, x_label: str | None = None) -> pd.DataFrame:
         source (lower case), time and norm_cal, plus with x_label: x (over-the-top
         elevations folded, datetimes for "time") and x_fit (numeric x for fits;
         days since the first obs for "time").
+
+    Raises
+    ------
+    KeyError
+        If x_label is not a field of result_dict, e.g. fit_amp in results made
+        before make_abscal saved it.
     """
+    if x_label and any(
+        x_label not in entry
+        for freqs in result_dict.values()
+        for entry in freqs.values()
+    ):
+        raise KeyError(
+            f"{x_label!r} is not in result_dict; rerun make_abscal for results with it"
+        )
     df = pd.DataFrame(
         [
             (freq, ufm, src, t, x, y)

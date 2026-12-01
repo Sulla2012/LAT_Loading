@@ -22,7 +22,8 @@ AXIS_LABELS = {
     "el": ("Elevation", "deg"),
     "time": ("Date", None),
     "relcal": ("Relcal", None),
-    "amp": ("Amplitude", None),
+    "amp": ("Abscal amplitude", "pW"),
+    "fit_amp": ("Beam fit amplitude", "pW"),
 }
 # Fields that take a few fixed values (e.g. scan elevations): medians are taken
 # per value instead of in equal-count bins
