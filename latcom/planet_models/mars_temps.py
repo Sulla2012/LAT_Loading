@@ -41,7 +41,7 @@ def planck_to_rj(t_b: float, freq: float) -> float:
     return float(x / np.expm1(x / t_b))
 
 
-def get_mars_temp(obs_id: str, band: str) -> float:
+def get_mars_temp(obs_id: str, band: str, planck_correction: float = 0.98) -> float:
     """
     Get the RJ temperature of Mars for a given observation ID and band.
 
@@ -56,6 +56,9 @@ def get_mars_temp(obs_id: str, band: str) -> float:
         The observation time (unix) to get the temperature at.
     band : str
         The band, e.g. "f090".
+    planck_correction : float, default 0.98
+        Planck LII found a discrepancy of 2% between their measurements and the Lellouch model.
+        Correct for that discrepancy using the 100-353 fit.
 
     Returns
     -------
@@ -107,4 +110,4 @@ def get_mars_temp(obs_id: str, band: str) -> float:
         os.chmod(tmp, 0o660)
         os.replace(tmp, CACHE_PATH)
 
-    return planck_to_rj(T_b[tb_time][cache_key], MODEL_FREQS[band])
+    return planck_to_rj(planck_correction * T_b[tb_time][cache_key], MODEL_FREQS[band])
