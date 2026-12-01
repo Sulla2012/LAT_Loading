@@ -4,57 +4,99 @@ from pathlib import Path
 
 import dill as pk
 import numpy as np
+from astropy import constants as const
+from astropy import units as u
 from marsmodel import mars_brightness
 
 CACHE_PATH = Path(__file__).with_name("mars_temps.pk")
+# Frequency (GHz) the Mars model is evaluated at for each band
+MODEL_FREQS = {
+    "f030": 30.0,
+    "f040": 40.0,
+    "f090": 90.0,
+    "f150": 150.0,
+    "f220": 220.0,
+    "f280": 280.0,
+}
+H_OVER_K = (const.h * u.GHz / const.k_B).to_value(u.K)  # h nu / k for nu = 1 GHz
 
 
-def get_mars_temp(obs_id: str, band: str):
+def planck_to_rj(t_b: float, freq: float) -> float:
     """
-    Get the brightness temperature of Mars for a given observation ID and band.
+    Convert a (Planck) brightness temperature to a Rayleigh-Jeans temperature.
 
-    Parameters:
-    -----------
-    obs_id : str
-           The observation ID for which to retrieve the brightness temperature.
-    band : str
-           The band for which to retrieve the brightness temperature.
+    Parameters
+    ----------
+    t_b : float
+        Brightness temperature in K.
+    freq : float
+        Frequency in GHz.
 
-    Returns:
-    --------
-    T_b[tb_time][band] : float
-           The brightness temperature of Mars for the given observation ID and band.
-    Raises:
+    Returns
     -------
-    ValueError
-           If no Mars data is available for the given observation ID.
+    t_rj : float
+        RJ temperature in K: (h nu / k) / (exp(h nu / k T_b) - 1).
     """
-    bands = ["f030", "f040", "f090", "f150", "f220", "f280"]
+    x = H_OVER_K * freq
+    return float(x / np.expm1(x / t_b))
+
+
+def get_mars_temp(obs_id: str, band: str) -> float:
+    """
+    Get the RJ temperature of Mars for a given observation ID and band.
+
+    The Mars model gives the disc averaged Planck brightness temperature at
+    MODEL_FREQS, cached in mars_temps.pk by obs time and band; it is
+    converted to an RJ temperature at the same frequency, as the abscals
+    are in K_RJ.
+
+    Parameters
+    ----------
+    obs_id : str
+        The observation time (unix) to get the temperature at.
+    band : str
+        The band, e.g. "f090".
+
+    Returns
+    -------
+    t_rj : float
+        The RJ temperature of Mars in K.
+
+    Raises
+    ------
+    ValueError
+        If the band is not valid.
+    """
+    if band not in MODEL_FREQS:
+        raise ValueError(f"Invalid band {band}. Must be one of {list(MODEL_FREQS)}.")
     # mars_temps.pk is keyed by the band without the "f", e.g. "090"
     cache_key = band.removeprefix("f")
     with open(CACHE_PATH, "rb") as f:
         T_b = pk.load(f)
-    if band not in bands:
-        raise ValueError(
-            "Invalid band. Must be one of 'f030', 'f040', 'f090', 'f150', 'f220', 'f280'."
-        )
-    tb_time = 0
-    for key in T_b:
-        if np.abs(int(obs_id) - int(key)) <= 300:  # Within 5 minutes is OK
-            tb_time = key
-            return T_b[tb_time][cache_key]
-    if not tb_time:
-        T_b[int(obs_id)] = {}
+    t_obs = int(obs_id)
+    # A cached time within 5 minutes is OK. Older entries only have the MF/UHF
+    # bands, so an entry without this band is recomputed.
+    tb_time = next(
+        (
+            key
+            for key, tbs in T_b.items()
+            if abs(t_obs - int(key)) <= 300 and cache_key in tbs
+        ),
+        None,
+    )
+    if tb_time is None:
         r = mars_brightness(
-            int(obs_id),
+            t_obs,
             hpbw=30,
             roughness=12,
             penetration=12,
             dielectric=2.25,
-            frequencies=[30, 40, 90, 150, 220, 280],
+            frequencies=list(MODEL_FREQS.values()),
         )
-        for i, cur_band in enumerate(bands):
-            T_b[int(obs_id)][cur_band.removeprefix("f")] = r.Tb[i]
+        tb_time = t_obs
+        T_b[tb_time] = {
+            b.removeprefix("f"): tb for b, tb in zip(MODEL_FREQS, r.Tb, strict=True)
+        }
         # Write to a unique temp file and rename it over the cache, so threads
         # and MPI ranks reading the cache never see a partially written file.
         # Concurrent writers can drop each other's new entries, which only costs
@@ -65,4 +107,4 @@ def get_mars_temp(obs_id: str, band: str):
         os.chmod(tmp, 0o660)
         os.replace(tmp, CACHE_PATH)
 
-        return T_b[int(obs_id)][cache_key]
+    return planck_to_rj(T_b[tb_time][cache_key], MODEL_FREQS[band])
