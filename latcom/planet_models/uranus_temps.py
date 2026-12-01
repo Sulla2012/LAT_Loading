@@ -7,7 +7,8 @@ from .esa_models import get_esa_temp
 # Ratio of the Planck measured Uranus band averaged radiance to the ESA4
 # prediction over the same Planck bandpass (PR2 RIMOs), at the bandpass
 # weighted centroid frequency (GHz) of each Planck band:
-# - 70 GHz: Maris et al. 2021 Table 13 B_p, plus the CMB blocking term.
+# - 70 GHz: Maris et al. 2021 Table 13 B_p (already blocking corrected), times
+#   a bandpass mismatch factor from their T_b^(ba).
 # - 100-353 GHz: Planck Int. LII (2017) Table 4 T(nu_c), colour correction
 #   undone with the Uranus kappa_1 of Table 2, plus the CMB blocking term,
 #   times the ratio of the Mars/Jupiter kappa_1 of Table 2 to those computed
@@ -15,7 +16,7 @@ from .esa_models import get_esa_temp
 # Errors on the ratios: 0.012, 0.005, 0.006, 0.006, 0.009.
 # Reproduce with: python -m latcom.planet_models.planck_uranus_ratio
 PLANCK_FREQS = np.array([70.5, 101.3, 142.8, 221.9, 361.3])
-PLANCK_RATIOS = np.array([0.8897, 0.9529, 1.0025, 1.0005, 1.0058])
+PLANCK_RATIOS = np.array([0.8887, 0.9529, 1.0025, 1.0005, 1.0058])
 
 
 def planck_scale(nu: np.ndarray) -> np.ndarray:
