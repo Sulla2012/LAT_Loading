@@ -10,6 +10,7 @@ imports:
   - sotodlib.io.metadata
 
 obsfiledb: '{basedir}/lat_obsfiledb_local.sqlite'
+obsfiledb.prefix: /global/cfs/cdirs/sobs/data
 obsdb: '{basedir}/lat_obsdb_240911m_local.sqlite'
 
 obs_loader_type: 'obs-book'

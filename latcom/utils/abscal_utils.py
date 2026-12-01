@@ -4,7 +4,7 @@ and to collate them into the abscal ManifestDb.
 """
 
 import warnings
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cache
 from pathlib import Path
 
@@ -16,6 +16,7 @@ import sotodlib.io.metadata as io_meta
 from astropy import constants as consts
 from astropy.table import Table
 from astropy.time import Time
+from scipy import stats
 from sotodlib import core
 from sotodlib.core.metadata.loader import LoaderError
 
@@ -26,7 +27,6 @@ from latcom.utils.common import (
     DATA_DIR,
     bands_for_ufm,
     cmb_conv,
-    get_band_flag,
     keys_from_wafer,
     ot_from_ufm,
     ufm_dict,
@@ -51,6 +51,7 @@ PEROBS_FIELDS = {
     "obs": "obs_id",
     "source": "source",
     "amp": "amp",
+    "fit_amp": "fit_amp",
     "cal": "abscal",
     "raw_cal": "raw_abscal",
     "cal_cmb": "abscal_cmb",
@@ -64,7 +65,7 @@ PEROBS_FIELDS = {
 }
 RESULT_FIELDS = (*PEROBS_FIELDS, "time")
 # abscal_perobs columns filled with NaN when make_abscal didn't save them
-OPTIONAL_PEROBS = ("solid_angle", "el", "pwv")
+OPTIONAL_PEROBS = ("solid_angle", "el", "pwv", "fit_amp")
 # Abscal columns of the per obs results dataframe
 CAL_COLS = ("cals", "raw_cals", "cals_cmb", "raw_cals_cmb")
 
@@ -74,37 +75,14 @@ CAL_COLS = ("cals", "raw_cals", "cals_cmb", "raw_cals_cmb")
 ################################################################
 
 
-def get_relcal(meta: core.AxisManager, ufm: str, band: str) -> float:
-    """
-    Get the relcal for a given observation, ufm, and frequency.
-
-    Parameters
-    ----------
-    meta : AxisManager
-        The metadata containing preprocessing information.
-    ufm : str
-        The ufm ID to get relcal for.
-    band : str
-        The frequency band to get relcal for.
-
-    Returns
-    -------
-    relcal : float
-        The relcal for the given observation, ufm, and frequency, averaged over all dets.
-    """
-    flag = get_band_flag(meta, ufm, band)
-    if len(flag) == 0:
-        print(f"No relcal info for obs {meta.obs_info.obs_id}, ufm {ufm}, band {band}")
-        return np.nan
-    flag = flag * (meta.relcal.rel_factor_error < 0.1)
-    return np.nanmean(meta.relcal.rel_factor[flag])
-
-
 def get_obs_relcal(
     ctx: core.Context, obs_id: str, stream_id: str, ufm: str, band: str
 ) -> float:
     """
-    Load the metadata of one UFM/band of an observation and get its mean relcal.
+    Load the metadata of one UFM/band of an observation and get its mean relcal,
+    over dets with an assigned bias group and a relcal error below 0.1. Dets are
+    selected by array as well as stream id, since the LF arrays share one stream
+    (e.g. "mfm_lot1").
 
     Parameters
     ----------
@@ -113,26 +91,34 @@ def get_obs_relcal(
     obs_id : str
         Observation to load.
     stream_id : str
-        Stream id of the UFM, e.g. "ufm_mv11".
+        Stream id of the UFM, e.g. "ufm_mv11" or "mfm_lot1".
     ufm : str
-        The ufm, e.g. "mv11".
+        The array, e.g. "mv11" or "ln3".
     band : str
         The band, e.g. "f090".
 
     Returns
     -------
     relcal : float
-        The mean relcal, or NaN if the metadata can't be loaded.
+        The mean relcal, or NaN if the metadata can't be loaded or has no good dets.
     """
     try:
         meta = ctx.get_meta(
             obs_id,
-            dets={"dets:stream_id": stream_id, "dets:wafer.bandpass": band},
+            dets={
+                "dets:stream_id": stream_id,
+                "dets:wafer.array": ufm,
+                "dets:wafer.bandpass": band,
+            },
         )
-        return get_relcal(meta, ufm, band)
+        good = (meta.det_cal.bg >= 0) & (meta.relcal.rel_factor_error < 0.1)
     except (LoaderError, KeyError, AttributeError) as e:
         print(f"No relcal for obs {obs_id}, ufm {ufm}, band {band}: {e!r}")
         return np.nan
+    if not np.any(good):
+        print(f"No good relcal dets for obs {obs_id}, ufm {ufm}, band {band}")
+        return np.nan
+    return float(np.nanmean(meta.relcal.rel_factor[good]))
 
 
 ################################################################
@@ -286,6 +272,24 @@ def load_atmosphere_eff(path: str | Path = DATA_DIR / "atmosphere_eff.pk") -> di
         return pk.load(f)
 
 
+def fold_elevation(el: float) -> float:
+    """
+    Convert an over-the-top elevation (recorded as el > 90) to the equivalent
+    elevation above the horizon.
+
+    Parameters
+    ----------
+    el : float
+        Elevation in degrees.
+
+    Returns
+    -------
+    el : float
+        180 - el if el > 90, else el (NaN is passed through).
+    """
+    return 180 - el if el > 90 else el
+
+
 def get_single_abscal(
     amp: float,
     planet: str,
@@ -350,8 +354,7 @@ def get_single_abscal(
     if atmosphere_eff is None:
         atmosphere_eff = load_atmosphere_eff()
 
-    if el_obs > 90:
-        el_obs = 180 - el_obs
+    el_obs = fold_elevation(el_obs)
     try:
         obs_key_el = next(
             el for el in atmosphere_eff["LF"]["LF_1"] if np.abs(int(el) - el_obs) < 2.5
@@ -438,7 +441,7 @@ def make_results_dict(
 ) -> dict:
     """
     Collate the per map abscals written by make_abscal and organize them
-    by [ufm][freq].
+    by [ufm][freq]. Over-the-top elevations are folded, see fold_elevation.
 
     Parameters
     ----------
@@ -463,6 +466,7 @@ def make_results_dict(
         entry = result_dict[ufm][freq]
         for field, col in PEROBS_FIELDS.items():
             entry[field].append(getattr(row, col))
+        entry["el"][-1] = fold_elevation(entry["el"][-1])
         entry["time"].append(float(row.obs_id.split("_")[1]))
     return result_dict
 
@@ -471,7 +475,9 @@ def get_tube_abscal(
     ot: str, full_df: pd.DataFrame
 ) -> tuple[float, float, float, float]:
     """
-    Get the relcal-corrected abscals for a given tube, averaged over its UFMs.
+    Get the abscals for a given tube: the simple mean of the per map abscals
+    of all of its UFMs. Maps are made with relcal applied, so no relcal
+    weighting is done here.
 
     Parameters
     ----------
@@ -493,14 +499,15 @@ def get_tube_abscal(
         The raw abscal in K_CMB/pW.
     """
     ot_df = full_df[full_df.ufms.isin(ufm_dict[ot])]
-    return tuple(float(np.nanmean(ot_df[col] * ot_df.relcals)) for col in CAL_COLS)
+    return tuple(float(np.nanmean(ot_df[col])) for col in CAL_COLS)
 
 
 def compute_tube_abscals(ot: str, tube_df: pd.DataFrame) -> dict[str, tuple]:
     """
-    Compute the abscals of each UFM in a tube: the tube averaged relcal-corrected
-    abscal divided by the UFM's mean relcal. UFMs without observations, or
-    without any finite relcal, get the average of their tube-mates.
+    Compute the abscals of each UFM in a tube. Every UFM gets the tube
+    averaged abscal (see get_tube_abscal); the per detector differences come
+    from relcal when the abscal is applied. Each UFM's solid angle is the
+    mean over its own maps, or the mean of its tube-mates' if it has none.
 
     Parameters
     ----------
@@ -516,22 +523,17 @@ def compute_tube_abscals(ot: str, tube_df: pd.DataFrame) -> dict[str, tuple]:
         with cals in K/pW or K_CMB/pW and omega the beam solid angle in sr.
     """
     tube_cals = get_tube_abscal(ot, tube_df)
+    omegas = {
+        ufm: float(np.nanmean(tube_df.omegas[tube_df.ufms == ufm]))
+        for ufm in ufm_dict[ot]
+        if (tube_df.ufms == ufm).any()
+    }
+    mates_omega = float(np.nanmean(list(omegas.values()))) if omegas else np.nan
     abscals = {}
     for ufm in ufm_dict[ot]:
-        ufm_df = tube_df[tube_df.ufms == ufm]
-        relcals = ufm_df.relcals[np.isfinite(ufm_df.relcals)]
-        if len(relcals):
-            abscals[ufm] = (
-                *(float(c / relcals.mean()) for c in tube_cals),
-                float(np.nanmean(ufm_df.omegas)),
-            )
-
-    mates = np.array(list(abscals.values())).reshape(-1, 5)
-    for ufm in ufm_dict[ot]:
-        if ufm not in abscals:
-            reason = "relcal" if (tube_df.ufms == ufm).any() else "obs"
-            print(f"No {reason} for {ufm}, using the average of its tube-mates")
-            abscals[ufm] = tuple(float(x) for x in np.nanmean(mates, axis=0))
+        if ufm not in omegas:
+            print(f"No obs for {ufm}, using the solid angle of its tube-mates")
+        abscals[ufm] = (*tube_cals, omegas.get(ufm, mates_omega))
     return abscals
 
 
@@ -577,6 +579,7 @@ def make_db(
 ) -> core.metadata.ManifestDb:
     """
     Write per-epoch abscals to h5_path and make the ManifestDB indexing them.
+    Abscals are keyed by dets:wafer.array and dets:wafer.bandpass.
 
     Parameters
     ----------
@@ -616,16 +619,19 @@ def make_db(
                 for ufm, cals in compute_tube_abscals(ot, tube_df).items():
                     abscals[ufm, freq] = cals
 
+        # Keyed by array rather than stream id, since the LF arrays share one stream
         data = []
         for ufm in ufms:
             for freq in bands_for_ufm(ufm):
                 cals = abscals.get((ufm, freq), (np.nan,) * 5)
-                data.append((f"ufm_{ufm}", freq, *cals))
-            data.append((f"ufm_{ufm}", "NC", *[np.nan] * 5))
+                data.append((ufm, freq, *cals))
+            data.append((ufm, "NC", *[np.nan] * 5))
+        # Dets not assigned to an array, so they still match a (NaN) row
+        data.append(("", "NC", *[np.nan] * 5))
 
         rs = core.metadata.ResultSet(
             keys=[
-                "dets:stream_id",
+                "dets:wafer.array",
                 "dets:wafer.bandpass",
                 "abscal_rj",
                 "raw_abscal_rj",
@@ -648,3 +654,378 @@ def make_db(
             filename=Path(h5_path).name,
         )
     return db
+
+
+def read_db_cals(
+    db_path: str | Path,
+) -> dict[tuple[float, float], dict[str, float]]:
+    """
+    Read the abscal_rj of every UFM and band in each epoch of an abscal ManifestDb.
+
+    Parameters
+    ----------
+    db_path : str | Path
+        Path to the abscals.sqlite written by make_abscal (see make_db); the h5
+        files it indexes are read from the same directory.
+
+    Returns
+    -------
+    db_cals : dict[tuple[float, float], dict[str, float]]
+        Epoch [start, stop) unix times -> abscal_rj keyed by "<freq>_<ufm>".
+    """
+    db_path = Path(db_path)
+    db_cals = {}
+    for entry in core.metadata.ManifestDb(str(db_path)).inspect():
+        rs = io_meta.read_dataset(
+            str(db_path.parent / entry["filename"]), entry["dataset"]
+        )
+        db_cals[tuple(entry["obs:timestamp"])] = {
+            f"{freq}_{ufm}": cal
+            for ufm, freq, cal in zip(
+                rs["dets:wafer.array"], rs["dets:wafer.bandpass"], rs["abscal_rj"]
+            )
+        }
+    return db_cals
+
+
+def normalize_abscals(
+    result_dict: dict, db_cals: dict[tuple[float, float], dict[str, float]]
+) -> dict:
+    """
+    Normalize each per obs abscal by the database abscal of its UFM and band in
+    the epoch the obs falls in. Adds a "norm_cal" field to result_dict in place.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Dictionary of per obs results by [ufm][freq], see make_results_dict.
+    db_cals : dict[tuple[float, float], dict[str, float]]
+        Epoch [start, stop) unix times -> database abscal keyed by "<freq>_<ufm>",
+        see read_db_cals.
+
+    Returns
+    -------
+    result_dict : dict
+        The input dictionary, with "norm_cal" added to every [ufm][freq]; NaN for
+        obs outside all epochs or without a database abscal.
+    """
+    for ufm, freqs in result_dict.items():
+        for freq, entry in freqs.items():
+            times = np.asarray(entry["time"], dtype=float)
+            ref = np.full(times.shape, np.nan)
+            for (start, stop), cals in db_cals.items():
+                ref[(times >= start) & (times < stop)] = cals.get(
+                    f"{freq}_{ufm}", np.nan
+                )
+            entry["norm_cal"] = np.asarray(entry["cal"], dtype=float) / ref
+    return result_dict
+
+
+################################################################
+# Null tests                                                   #
+################################################################
+
+
+def group_passes(times: np.ndarray, gap: float = 600.0) -> np.ndarray:
+    """
+    Label the planet pass each obs belongs to: obs (of any UFM) starting within
+    ``gap`` seconds of the previous one are the same pass.
+
+    Parameters
+    ----------
+    times : np.ndarray
+        Obs start times (unix seconds).
+    gap : float, default 600.0
+        Largest gap in seconds between consecutive obs of one pass.
+
+    Returns
+    -------
+    labels : np.ndarray
+        Integer pass label per obs, in the order of ``times``.
+    """
+    times = np.asarray(times, dtype=float)
+    order = np.argsort(times)
+    labels = np.empty(len(times), dtype=int)
+    labels[order] = np.cumsum(np.r_[True, np.diff(times[order]) > gap]) - 1
+    return labels
+
+
+def norm_cal_df(result_dict: dict, x_label: str | None = None) -> pd.DataFrame:
+    """
+    Flatten the norm_cal of a result_dict, optionally with one per obs field.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see normalize_abscals.
+    x_label : str | None, default None
+        Per obs field to pair with norm_cal, e.g. "pwv", "el" or "time".
+
+    Returns
+    -------
+    df : pd.DataFrame
+        One row per obs with finite norm_cal (and x), with columns band, ufm,
+        source (lower case), time and norm_cal, plus with x_label: x (over-the-top
+        elevations folded, datetimes for "time") and x_fit (numeric x for fits;
+        days since the first obs for "time").
+
+    Raises
+    ------
+    KeyError
+        If x_label is not a field of result_dict, e.g. fit_amp in results made
+        before make_abscal saved it.
+    """
+    if x_label and any(
+        x_label not in entry
+        for freqs in result_dict.values()
+        for entry in freqs.values()
+    ):
+        raise KeyError(
+            f"{x_label!r} is not in result_dict; rerun make_abscal for results with it"
+        )
+    df = pd.DataFrame(
+        [
+            (freq, ufm, src, t, x, y)
+            for ufm, freqs in result_dict.items()
+            for freq, entry in freqs.items()
+            for src, t, x, y in zip(
+                entry["source"],
+                entry["time"],
+                entry[x_label] if x_label else entry["time"],
+                entry["norm_cal"],
+            )
+        ],
+        columns=["band", "ufm", "source", "time", "x", "norm_cal"],
+    ).dropna(subset=["x", "norm_cal"])
+    df["source"] = df.source.str.lower()
+    if x_label is None:
+        return df.drop(columns="x")
+    if x_label == "el":
+        # Results pickles made before make_results_dict folded elevations need it
+        df["x"] = df.x.map(fold_elevation)
+    df["x_fit"] = df.x
+    if x_label == "time":
+        df["x_fit"] = (df.x - df.x.min()) / 86400
+        df["x"] = pd.to_datetime(df.x, unit="s", utc=True)
+    return df
+
+
+def block_bootstrap(
+    statistic: Callable[[np.ndarray], float],
+    passes: np.ndarray,
+    nboot: int = 2000,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """
+    Block bootstrap a statistic over planet passes: passes are drawn with
+    replacement and all obs of a drawn pass are kept together.
+
+    Parameters
+    ----------
+    statistic : Callable[[np.ndarray], float]
+        Statistic of the obs at the given indices.
+    passes : np.ndarray
+        Pass label of each obs, see group_passes.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    rng : np.random.Generator | None, default None
+        Random generator; seeded with 0 if None.
+
+    Returns
+    -------
+    boot : np.ndarray
+        The statistic of each resample.
+    """
+    rng = np.random.default_rng(0) if rng is None else rng
+    members = [np.flatnonzero(passes == p) for p in np.unique(passes)]
+    return np.array(
+        [
+            statistic(np.concatenate([members[p] for p in draw]))
+            for draw in rng.integers(len(members), size=(nboot, len(members)))
+        ]
+    )
+
+
+def _slope(x: np.ndarray, y: np.ndarray, offsets: np.ndarray) -> float:
+    """
+    Least squares slope of y vs x with one free offset per column of ``offsets``.
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Independent variable.
+    y : np.ndarray
+        Dependent variable.
+    offsets : np.ndarray
+        (n, k) one-hot matrix of the group (e.g. source) of each point.
+
+    Returns
+    -------
+    slope : float
+        Fitted slope.
+    """
+    return np.linalg.lstsq(np.column_stack([x, offsets]), y, rcond=None)[0][0]
+
+
+def null_test(
+    x: np.ndarray,
+    y: np.ndarray,
+    times: np.ndarray,
+    sources: np.ndarray | None = None,
+    nboot: int = 2000,
+    nperm: int = 2000,
+    gap: float = 600.0,
+    seed: int = 0,
+) -> dict[str, float]:
+    """
+    Test y (e.g. norm_cal) for a linear trend with x (e.g. pwv).
+
+    The slope is fit with a free offset per source, and its error comes from a
+    block bootstrap over planet passes (see group_passes): passes are resampled
+    with replacement, keeping all obs of a pass together, since UFMs observing
+    the same pass share its PWV, elevation, planet model and pointing. Spearman's
+    rank correlation is a robustness check against outliers; its p value is
+    likewise pass-aware, from a permutation test that shuffles the pass-mean x
+    among passes (so the obs of a pass always move together).
+
+    Parameters
+    ----------
+    x : np.ndarray
+        Variable tested against, one value per obs.
+    y : np.ndarray
+        Values tested for a trend, one per obs.
+    times : np.ndarray
+        Obs start times (unix seconds), used to group obs into passes.
+    sources : np.ndarray | None, default None
+        Source (planet) of each obs; each gets its own offset. One common offset
+        if None.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    nperm : int, default 2000
+        Number of pass permutations for the Spearman p value.
+    gap : float, default 600.0
+        Pass grouping gap in seconds, see group_passes.
+    seed : int, default 0
+        Seed of the bootstrap and permutation random generator.
+
+    Returns
+    -------
+    result : dict[str, float]
+        n (obs), npass (passes), slope, slope_err (block bootstrap), z
+        (slope / slope_err), effect (slope times the 16-84% range of x, i.e. the
+        change in y across the typical range of x), spearman_rho (of y vs the
+        pass-mean x) and spearman_p (two-sided, from the pass permutations).
+        Obs with non-finite x or y are dropped first.
+    """
+    x, y, times = (np.asarray(a, dtype=float) for a in (x, y, times))
+    sources = np.zeros(len(x)) if sources is None else np.asarray(sources)
+    good = np.isfinite(x) & np.isfinite(y) & np.isfinite(times)
+    x, y, times, sources = x[good], y[good], times[good], sources[good]
+    offsets = pd.get_dummies(sources, dtype=float).to_numpy()
+    slope = _slope(x, y, offsets)
+
+    passes = group_passes(times, gap)
+    rng = np.random.default_rng(seed)
+    boot = block_bootstrap(
+        lambda idx: _slope(x[idx], y[idx], offsets[idx]), passes, nboot, rng
+    )
+    slope_err = float(np.std(boot))
+
+    # Spearman vs the pass-mean x, with the null from shuffling it among passes
+    npass = passes.max() + 1
+    xbar = np.bincount(passes, weights=x) / np.bincount(passes)
+    rho = stats.spearmanr(xbar[passes], y)[0]
+    perm = [
+        stats.spearmanr(xbar[rng.permutation(npass)][passes], y)[0]
+        for _ in range(nperm)
+    ]
+    p = (1 + np.sum(np.abs(perm) >= abs(rho))) / (1 + nperm)
+    return {
+        "n": len(x),
+        "npass": int(npass),
+        "slope": float(slope),
+        "slope_err": slope_err,
+        "z": slope / slope_err,
+        "effect": slope * float(np.diff(np.percentile(x, [16, 84]))[0]),
+        "spearman_rho": float(rho),
+        "spearman_p": float(p),
+    }
+
+
+def planet_abscals(
+    result_dict: dict,
+    statistic: Callable[[np.ndarray], float] = np.median,
+    nboot: int = 2000,
+    min_passes: int = 5,
+    gap: float = 600.0,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """
+    Summarize norm_cal per band and planet, with block bootstrap errors.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see normalize_abscals.
+    statistic : Callable[[np.ndarray], float], default np.median
+        Central value of the norm_cals of one band and planet.
+    nboot : int, default 2000
+        Number of bootstrap resamples.
+    min_passes : int, default 5
+        Fewest passes for a bootstrap error; err is NaN below this, since the
+        resamples of a few passes underestimate the spread (zero for one pass).
+    gap : float, default 600.0
+        Pass grouping gap in seconds, see group_passes.
+    seed : int, default 0
+        Seed of the bootstrap random generator.
+
+    Returns
+    -------
+    table : pd.DataFrame
+        Indexed by (band, source), with columns n (obs), npass (passes), value
+        (statistic of norm_cal) and err (its block bootstrap std over passes).
+    """
+    rng = np.random.default_rng(seed)
+    rows = {}
+    for (band, source), d in norm_cal_df(result_dict).groupby(["band", "source"]):
+        y = d.norm_cal.to_numpy()
+        passes = group_passes(d.time.to_numpy(), gap)
+        npass = int(passes.max() + 1)
+        boot = block_bootstrap(lambda idx, y=y: statistic(y[idx]), passes, nboot, rng)
+        rows[band, source] = {
+            "n": len(y),
+            "npass": npass,
+            "value": float(statistic(y)),
+            "err": float(np.std(boot)) if npass >= min_passes else np.nan,
+        }
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis(["band", "source"])
+
+
+def compare_planets(table: pd.DataFrame) -> pd.DataFrame:
+    """
+    Difference of the per planet norm_cals for each pair of planets in a band.
+
+    Different planets are observed in separate passes, so their errors are
+    independent and add in quadrature.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Per band and planet norm_cals, see planet_abscals.
+
+    Returns
+    -------
+    diffs : pd.DataFrame
+        One row per band and planet pair (a, b), with columns band, a, b, diff
+        (value of a - value of b), err and z (diff / err); err and z are NaN if
+        either planet has too few passes for an error.
+    """
+    rows = []
+    for band, t in table.groupby(level="band"):
+        t = t.droplevel("band")
+        for i, a in enumerate(t.index):
+            for b in t.index[i + 1 :]:
+                diff = t.value[a] - t.value[b]
+                err = np.hypot(t.err[a], t.err[b])
+                rows.append((band, a, b, diff, err, diff / err))
+    return pd.DataFrame(rows, columns=["band", "a", "b", "diff", "err", "z"])

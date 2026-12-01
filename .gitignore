@@ -5,6 +5,8 @@
 *.h5
 *.sqlite
 *.fits
+*.out
+abscals/radius_sweep*
 
 __pycache__/
 .ipynb_checkpoints/
@@ -13,6 +15,7 @@ plts/
 pks/
 backups/
 code_graveyard/
+slurm/
 
 20250321_lat.ipynb
 

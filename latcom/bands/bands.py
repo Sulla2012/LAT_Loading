@@ -6,6 +6,13 @@ https://simonsobs.atlassian.net/wiki/spaces/DM/pages/1660616705/passbands+Metada
 else we use the average over all frequencies. Note there are no site measured LF bandcenters, so we use the values provided by Tommy on Slack, June 8, 2026
 """
 
+from collections.abc import Callable
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
 bandcenters = {
     "mv11": {"f090": 93.3, "f150": 146.3},
     "mv13": {"f090": 93.2, "f150": 145.5},
@@ -89,3 +96,104 @@ bandwidths = {
     "ln3": {"f030": 4.7, "f040": 16.9},
     "ln4": {"f030": 4.7, "f040": 16.9},
 }
+
+BAND_DIR = Path(__file__).parent
+# Measured (per UFM) and median bandpass files for each band. LF has none.
+BANDPASS_FILES = {
+    "f090": ("LAT_MF_bands.csv", "LAT_MF_median_bands.csv"),
+    "f150": ("LAT_MF_bands.csv", "LAT_MF_median_bands.csv"),
+    "f220": ("LAT_UHF_bands.csv", "LAT_UHF_median_bands.csv"),
+    "f280": ("LAT_UHF_bands.csv", "LAT_UHF_median_bands.csv"),
+}
+
+
+@cache
+def _read_bandpasses(fname: str) -> pd.DataFrame:
+    """
+    Read a bandpass csv, indexed by frequency in GHz.
+
+    Parameters
+    ----------
+    fname : str
+        File name in BAND_DIR.
+
+    Returns
+    -------
+    bandpasses : pd.DataFrame
+        One column of relative spectral response per UFM/band.
+    """
+    return pd.read_csv(BAND_DIR / fname, index_col="frequency")
+
+
+@cache
+def get_bandpass(
+    ufm: str, band: str, lobe_frac: float = 0.05
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """
+    Main lobe of the measured bandpass of a UFM/band, falling back to the
+    median bandpass of the band when the UFM has no measurement.
+
+    Only the contiguous region around the peak where the response is above
+    lobe_frac of the peak is kept: outside it the measured response is
+    noise dominated.
+
+    Parameters
+    ----------
+    ufm : str
+        UFM name, e.g. "mv13".
+    band : str
+        Band, e.g. "f090".
+    lobe_frac : float, default 0.05
+        Fraction of the peak response that bounds the main lobe.
+
+    Returns
+    -------
+    bandpass : tuple[np.ndarray, np.ndarray] | None
+        (frequencies in GHz, response normalized to a peak of 1), or None if
+        there is no bandpass for this band (LF).
+    """
+    if band not in BANDPASS_FILES:
+        return None
+    measured, median = (_read_bandpasses(f) for f in BANDPASS_FILES[band])
+    col = f"{ufm}_{band}"
+    tau = measured[col] if col in measured else median[f"median_{band}"]
+    tau = (tau / tau.max()).to_numpy()
+    peak = int(tau.argmax())
+    above = tau > lobe_frac
+    lo = (
+        peak - int(np.argmin(above[peak::-1])) + 1 if not above[: peak + 1].all() else 0
+    )
+    hi = peak + int(np.argmin(above[peak:])) if not above[peak:].all() else len(tau)
+    return measured.index.to_numpy()[lo:hi], tau[lo:hi]
+
+
+def band_average(
+    spectrum: Callable[[np.ndarray], np.ndarray], ufm: str, band: str
+) -> float:
+    """
+    Bandpass weighted average of a spectrum over a UFM/band, falling back to
+    the spectrum at the band center when there is no bandpass (LF).
+
+    For an RJ temperature spectrum this is the effective temperature of the
+    source: the power from a source of RJ temperature T(nu) is proportional
+    to the integral of response(nu) * T(nu) over frequency.
+
+    Parameters
+    ----------
+    spectrum : Callable[[np.ndarray], np.ndarray]
+        The spectrum as a function of frequency in GHz.
+    ufm : str
+        UFM name.
+    band : str
+        Band.
+
+    Returns
+    -------
+    average : float
+        The band averaged spectrum.
+    """
+    bandpass = get_bandpass(ufm, band)
+    if bandpass is None:
+        return float(spectrum(np.asarray(bandcenters[ufm][band])))
+    nu, tau = bandpass
+    return float(np.sum(tau * spectrum(nu)) / np.sum(tau))
