@@ -11,15 +11,19 @@ Inputs:
   (*.fits is ignored); download them from the IRSA Planck mirror with
   bash latcom/bands/get_planck_rimos.sh
 - 70 GHz: Maris et al. 2021 (A&A 647, A104) Table 13 band averaged brightness
-  B_p. B_p is not corrected for CMB blocking (adding the blocking term
-  reproduces their T_b^(ba) = 133.4 K to 0.1%), so the blocking term is added.
+  B_p, which already includes the CMB blocking correction (their Eq. 26).
+  Their band average differs from one over the RIMO channel bandpass
+  (B^(ba)(T_b^(ba) = 133.4 K) over the RIMO bandpass is 0.9% above B_p), so
+  the ratio is multiplied by that mismatch factor, which puts the ESA4
+  prediction into their bandpass convention.
 - 100-353 GHz: Planck Int. LII (2017) Table 4 thermodynamic temperatures
   T(nu_c) at the reference frequencies, reported without the CMB blocking
-  correction and colour corrected with the ESA2 shape. The measured band
-  averaged radiance is B(nu_c, T) / kappa_1 (Uranus kappa_1 of Table 2) plus
-  the blocking term. The HFI channel bandpasses give blackbody kappa_1 ~0.5%
-  below the Table 2 Mars/Jupiter values (LII averages detector bandpasses),
-  so the ratios are multiplied by that mismatch factor.
+  correction (Sect. 2.1.3, Eq. 10) and colour corrected with the ESA2 shape.
+  The measured band averaged radiance is B(nu_c, T) / kappa_1 (Uranus kappa_1
+  of Table 2) plus the blocking term. The HFI channel bandpasses give
+  blackbody kappa_1 ~0.5% below the Table 2 Mars/Jupiter values (LII
+  averages detector bandpasses), so the ratios are multiplied by that
+  mismatch factor.
 
 The ESA4 model is intrinsic (no blocking), so the ratios compare like with like.
 """
@@ -40,8 +44,8 @@ H_OVER_K = (const.h * u.GHz / const.k_B).to_value(u.K)  # h nu / k for nu = 1 GH
 RJ_FACTOR = (2 * const.k_B * u.GHz**2 / const.c**2 / u.sr).to_value(u.MJy / u.sr / u.K)
 WAVENUMBER_TO_GHZ = const.c.to_value(u.cm / u.s) / 1e9  # HFI RIMO is in cm^-1
 
-# Maris+21 Table 13: Uranus 70 GHz B_p and error in MJy/sr
-LFI_70 = (20032.7, 265.6)
+# Maris+21 Table 13: Uranus 70 GHz B_p and error in MJy/sr, and T_b^(ba) in K
+LFI_70 = (20032.7, 265.6, 133.4)
 # LII Table 4 Uranus T(nu_c), stat. and syst. errors (K); Table 2 kappa_1 for
 # Uranus and for Mars, Jupiter
 HFI = {
@@ -128,15 +132,14 @@ def ratio_point(
     esa: Callable[[np.ndarray], np.ndarray],
 ) -> tuple[float, float, float]:
     """
-    Planck/ESA4 band averaged radiance ratio for one band, adding the CMB
-    blocking term to the measurement.
+    Planck/ESA4 band averaged radiance ratio for one band.
 
     Parameters
     ----------
     nu, tau : np.ndarray
         Planck bandpass.
     meas : float
-        Measured band averaged radiance, without blocking correction (MJy/sr).
+        Measured band averaged radiance, corrected for CMB blocking (MJy/sr).
     err : float
         Error on meas (MJy/sr).
     esa : Callable[[np.ndarray], np.ndarray]
@@ -148,7 +151,6 @@ def ratio_point(
         (bandpass weighted centroid frequency in GHz, ratio, ratio error).
     """
     pred = band_mean(nu, tau, RJ_FACTOR * nu**2 * esa(nu))
-    meas += band_mean(nu, tau, planck_radiance(nu, T_CMB))
     return band_mean(nu, tau, nu), meas / pred, err / pred
 
 
@@ -162,8 +164,11 @@ def planck_uranus_ratios() -> np.ndarray:
         Rows of (centroid frequency in GHz, ratio, ratio error).
     """
     esa = _load_esa_model("uranus_esa4.fits")
+    b_p, b_p_err, t_ba = LFI_70
     nu, tau = read_bandpass("LFI_RIMO_R2.50.fits", "BANDPASS_070", 1.0)
-    rows = [ratio_point(nu, tau, *LFI_70, esa)]
+    mismatch = band_mean(nu, tau, planck_radiance(nu, t_ba)) / b_p
+    cen, ratio, ratio_err = ratio_point(nu, tau, b_p, b_p_err, esa)
+    rows = [(cen, ratio * mismatch, ratio_err * mismatch)]
     for nu_c, (t, err_stat, err_sys, kappa, kappa_bb) in HFI.items():
         nu, tau = read_bandpass(
             "HFI_RIMO_R2.00.fits", f"BANDPASS_F{nu_c}", WAVENUMBER_TO_GHZ
@@ -180,7 +185,10 @@ def planck_uranus_ratios() -> np.ndarray:
         mismatch = np.mean(kappa_bb) / kappa_ours
         s_c = planck_radiance(nu_c, t)
         err = planck_radiance(nu_c, t + np.hypot(err_stat, err_sys)) - s_c
-        cen, ratio, ratio_err = ratio_point(nu, tau, s_c / kappa, err / kappa, esa)
+        blocking = band_mean(nu, tau, planck_radiance(nu, T_CMB))
+        cen, ratio, ratio_err = ratio_point(
+            nu, tau, s_c / kappa + blocking, err / kappa, esa
+        )
         rows.append((cen, ratio * mismatch, ratio_err * mismatch))
     return np.array(rows)
 
