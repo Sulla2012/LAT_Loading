@@ -83,7 +83,8 @@ def parse_dict(net_dict: dict, cmb: bool = False) -> pd.DataFrame:
     Parameters
     ----------
     net_dict : dict
-        Output of nets.py, organized by [ufm][freq].
+        Output of nets.py, organized by [ufm][freq]. Its abscal field is "cal"
+        (adjusted abscal), or "raw_cal" in outputs from before nets.py used it.
     cmb : bool, default False
         Convert NETs to uK_CMB rather than uK_RJ.
 
@@ -97,7 +98,11 @@ def parse_dict(net_dict: dict, cmb: bool = False) -> pd.DataFrame:
     for freq, ufm, sub in _iter_entries(net_dict, BANDS):
         conv = cmb_conv(freq) if cmb else 1
         for net, obs, ndet, cal, el in zip(
-            sub["nets"], sub["obs"], sub["ndets"], sub["raw_cal"], sub["el"]
+            sub["nets"],
+            sub["obs"],
+            sub["ndets"],
+            sub.get("cal", sub.get("raw_cal")),
+            sub["el"],
         ):
             if not _good_net(net, ndet):
                 continue

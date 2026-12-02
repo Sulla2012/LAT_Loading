@@ -11,7 +11,6 @@ from sotodlib import core
 
 import latcom.utils.net_utils as nu
 from latcom.utils.common import (
-    CTX_DIR,
     REPO_DIR,
     add_time_args,
     date_str,
@@ -33,7 +32,7 @@ def _make_parser() -> ap.ArgumentParser:
     parser.add_argument(
         "--ctx",
         "-c",
-        default=str(CTX_DIR / "smurf_det_preproc.yaml"),
+        default=str(nu.PREPROC_CTX),
         help="Path to context file used to query observations",
     )
     parser.add_argument(
@@ -68,9 +67,12 @@ def main() -> None:
     with multiprocessing.Pool() as pool:
         results = pool.map(driver_func, obs_ctx_list)
 
+    # Tagged with the time range, so runs over different ranges (e.g. parallel
+    # jobs, see net_utils.merge_results) don't overwrite each other
+    span = f"{args.start:%Y%m%d}_{args.end:%Y%m%d}"
     save_pickle(
         nu.parse_results(results, nu.NET_FIELDS),
-        os.path.join(args.outdir, f"nets_{date_str()}.pk"),
+        os.path.join(args.outdir, f"nets_{date_str()}_{span}.pk"),
     )
 
 

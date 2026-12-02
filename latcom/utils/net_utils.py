@@ -1,7 +1,7 @@
 """Helpers for nets.py and neps.py."""
 
 import datetime as dt
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -20,12 +20,10 @@ from latcom.utils.common import (
 )
 
 NEP_FIELDS = ("obs", "ndets", "el", "pwv", "neps", "phiconv")
-NET_FIELDS = ("obs", "ndets", "nets", "raw_cal", "el", "pwv", "neps", "phiconv")
+NET_FIELDS = ("obs", "ndets", "nets", "cal", "el", "pwv", "neps", "phiconv")
 
-# Preprocess config to use for obs before / after the switch date
-PREPROC_SWITCH = dt.datetime(2026, 3, 1, tzinfo=dt.timezone.utc)
-PREPROC_OLD = CTX_DIR / "preprocess_nominal_260616.yaml"
-PREPROC_NEW = CTX_DIR / "preprocess_260604.yaml"
+# Preprocess context (full ISO + ASO v2 run, with the local abscals) obs are loaded with
+PREPROC_CTX = CTX_DIR / "preprocess_full_v2_261202.yaml"
 
 
 def get_obs_ctx_list(
@@ -56,12 +54,10 @@ def get_obs_ctx_list(
     obs_ctx_list = []
     for obs in obs_list:
         obs_id = str(obs["obs_id"])
-        _, ctime, tel_tube = obs_id.split("_")[:3]
+        tel_tube = obs_id.split("_")[2]
         if tel_tube[3:] in lf_tubes:
             continue  # Skip LF tubes for now
-        timestamp = dt.datetime.fromtimestamp(int(ctime), tz=dt.timezone.utc)
-        ctx_path = PREPROC_OLD if timestamp < PREPROC_SWITCH else PREPROC_NEW
-        obs_ctx_list.append((obs_id, str(ctx_path)))
+        obs_ctx_list.append((obs_id, str(PREPROC_CTX)))
     return obs_ctx_list
 
 
@@ -148,7 +144,12 @@ def get_nets(
     results : list[dict] | None
         One dict per wafer/band with keys "ufm", "band" and NET_FIELDS:
         obs id, number of functioning dets, inverse variance averaged array NET,
-        raw abscal, central elevation, pwv, per det NEPs, and phase to pW conversions.
+        PWV/elevation adjusted abscal (K_RJ/pW), central elevation, pwv, per det
+        NEPs, and phase to pW conversions. Wafer/bands without any valid det NET
+        (e.g. zero white noise or no abscal) are skipped. The PREPROC_CTX
+        preprocessing multiplies the TODs by relcal.rel_factor before its noise
+        fit, so the white noise (and the NEPs) already include the relcal and it
+        is not applied again here.
     """
     obs_id, ctx_path = obs_ctx
     ctx = core.Context(ctx_path)
@@ -161,9 +162,14 @@ def get_nets(
             print(e)
             continue
 
-        raw_cal = np.nanmedian(meta.abscal.raw_abscal_rj[flag])
-        net_mes = 1e6 / np.sqrt(2) * wnoise * raw_cal * meta.relcal.rel_factor[flag]
+        cal = np.nanmedian(meta.abscal.abscal_rj[flag])
+        # wnoise is relcal calibrated by the preprocessing (its "calibrate" step
+        # with cal_array relcal.rel_factor), so only the abscal is applied
+        net_mes = 1e6 / np.sqrt(2) * wnoise * cal
         clean_nets = net_mes[net_mes > 50]
+        if clean_nets.size == 0:
+            print(f"No valid NETs for {obs_id} {ufm} {band}")
+            continue
         results.append(
             {
                 "ufm": ufm,
@@ -171,7 +177,7 @@ def get_nets(
                 "obs": obs_id,
                 "ndets": int(np.count_nonzero(wnoise)),
                 "nets": np.nansum(clean_nets ** (-2)) ** (-1 / 2),
-                "raw_cal": raw_cal,
+                "cal": cal,
                 "el": meta.obs_info.el_center,
                 "pwv": pwv[obs_id],
                 "neps": wnoise,
@@ -231,6 +237,31 @@ def get_neps(
             }
         )
     return results or None
+
+
+def merge_results(result_dicts: Iterable[dict]) -> dict:
+    """
+    Merge parse_results outputs, e.g. of nets.py runs over different time ranges,
+    by concatenating each [ufm][band][field] list.
+
+    Parameters
+    ----------
+    result_dicts : Iterable[dict]
+        Results organized by [ufm][band][field], see parse_results.
+
+    Returns
+    -------
+    merged : dict
+        Results organized by [ufm][band][field] with the lists of all inputs.
+    """
+    merged = {}
+    for result_dict in result_dicts:
+        for ufm, bands in result_dict.items():
+            for band, entry in bands.items():
+                out = merged.setdefault(ufm, {}).setdefault(band, {})
+                for field, values in entry.items():
+                    out.setdefault(field, []).extend(values)
+    return merged
 
 
 def parse_results(results: list[list[dict] | None], fields: tuple[str, ...]) -> dict:
