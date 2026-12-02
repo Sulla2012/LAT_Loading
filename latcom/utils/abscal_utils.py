@@ -5,6 +5,7 @@ and to collate them into the abscal ManifestDb.
 
 import warnings
 from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 
@@ -68,6 +69,19 @@ RESULT_FIELDS = (*PEROBS_FIELDS, "time")
 OPTIONAL_PEROBS = ("solid_angle", "el", "pwv", "fit_amp")
 # Abscal columns of the per obs results dataframe
 CAL_COLS = ("cals", "raw_cals", "cals_cmb", "raw_cals_cmb")
+# Columns of compare_planets
+COMPARE_COLS = [
+    "band",
+    "a",
+    "b",
+    "n_a",
+    "n_b",
+    "npass_a",
+    "npass_b",
+    "diff",
+    "err",
+    "z",
+]
 
 
 ################################################################
@@ -468,6 +482,31 @@ def make_results_dict(
             entry[field].append(getattr(row, col))
         entry["el"][-1] = fold_elevation(entry["el"][-1])
         entry["time"].append(float(row.obs_id.split("_")[1]))
+    return add_pwv_los(result_dict)
+
+
+def add_pwv_los(result_dict: dict) -> dict:
+    """
+    Add the line of sight PWV, pwv / sin(el), as a "pwv_los" field of every
+    [ufm][freq] in place. make_results_dict adds it; call this on results
+    pickles made before it did.
+
+    Parameters
+    ----------
+    result_dict : dict
+        Per obs results by [ufm][freq][field] with "pwv" (mm) and "el" (deg).
+
+    Returns
+    -------
+    result_dict : dict
+        The input dictionary, with "pwv_los" in mm (NaN where pwv or el is).
+    """
+    for freqs in result_dict.values():
+        for entry in freqs.values():
+            el = np.array([fold_elevation(e) for e in entry["el"]], dtype=float)
+            entry["pwv_los"] = np.asarray(entry["pwv"], dtype=float) / np.sin(
+                np.deg2rad(el)
+            )
     return result_dict
 
 
@@ -693,7 +732,11 @@ def normalize_abscals(
 ) -> dict:
     """
     Normalize each per obs abscal by the database abscal of its UFM and band in
-    the epoch the obs falls in. Adds a "norm_cal" field to result_dict in place.
+    the epoch the obs falls in. Adds a "norm_cal" field to result_dict in place,
+    and a "pred_amp" field: the amplitude (pW) the planet model predicts with the
+    database abscal, T_planet Omega_planet / (Omega_beam atm_adjust db_cal), i.e.
+    amp * norm_cal. Unlike amp it has no measurement noise, so trends of norm_cal
+    against it are not biased by the noise shared between amp and the abscal.
 
     Parameters
     ----------
@@ -706,8 +749,8 @@ def normalize_abscals(
     Returns
     -------
     result_dict : dict
-        The input dictionary, with "norm_cal" added to every [ufm][freq]; NaN for
-        obs outside all epochs or without a database abscal.
+        The input dictionary, with "norm_cal" and "pred_amp" added to every
+        [ufm][freq]; NaN for obs outside all epochs or without a database abscal.
     """
     for ufm, freqs in result_dict.items():
         for freq, entry in freqs.items():
@@ -718,6 +761,9 @@ def normalize_abscals(
                     f"{freq}_{ufm}", np.nan
                 )
             entry["norm_cal"] = np.asarray(entry["cal"], dtype=float) / ref
+            entry["pred_amp"] = (
+                np.asarray(entry["amp"], dtype=float) * entry["norm_cal"]
+            )
     return result_dict
 
 
@@ -1016,9 +1062,10 @@ def compare_planets(table: pd.DataFrame) -> pd.DataFrame:
     Returns
     -------
     diffs : pd.DataFrame
-        One row per band and planet pair (a, b), with columns band, a, b, diff
-        (value of a - value of b), err and z (diff / err); err and z are NaN if
-        either planet has too few passes for an error.
+        One row per band and planet pair (a, b), with columns band, a, b, n_a,
+        n_b (obs of each planet), npass_a, npass_b (their passes), diff (value
+        of a - value of b), err and z (diff / err); err and z are NaN if either
+        planet has too few passes for an error.
     """
     rows = []
     for band, t in table.groupby(level="band"):
@@ -1027,5 +1074,105 @@ def compare_planets(table: pd.DataFrame) -> pd.DataFrame:
             for b in t.index[i + 1 :]:
                 diff = t.value[a] - t.value[b]
                 err = np.hypot(t.err[a], t.err[b])
-                rows.append((band, a, b, diff, err, diff / err))
-    return pd.DataFrame(rows, columns=["band", "a", "b", "diff", "err", "z"])
+                counts = (t.n[a], t.n[b], t.npass[a], t.npass[b])
+                rows.append((band, a, b, *counts, diff, err, diff / err))
+    return pd.DataFrame(rows, columns=COMPARE_COLS)
+
+
+def _to_unix(t: float | str | None, default: float) -> float:
+    """
+    Convert a time to unix seconds.
+
+    Parameters
+    ----------
+    t : float | str | None
+        Unix time, a date string parsed as UTC (e.g. "2025-09-01"), or None.
+    default : float
+        Value returned for None.
+
+    Returns
+    -------
+    t : float
+        Unix time in seconds.
+    """
+    if t is None:
+        return default
+    if isinstance(t, str):
+        return pd.Timestamp(t, tz="UTC").timestamp()
+    return float(t)
+
+
+def restrict_time(
+    result_dict: dict, start: float | str | None = None, stop: float | str | None = None
+) -> dict:
+    """
+    Keep only the obs of a result_dict in [start, stop).
+
+    Parameters
+    ----------
+    result_dict : dict
+        Per obs results by [ufm][freq][field], see make_results_dict.
+    start : float | str | None, default None
+        Unix time or UTC date string of the first obs to keep; None for no limit.
+    stop : float | str | None, default None
+        Unix time or UTC date string to keep obs before; None for no limit.
+
+    Returns
+    -------
+    restricted : dict
+        New dictionary with the same structure; every per obs field (one entry
+        per obs time) is cut, other fields are kept as is. UFM/band entries left
+        without obs are dropped.
+    """
+    start, stop = _to_unix(start, -np.inf), _to_unix(stop, np.inf)
+    restricted = {}
+    for ufm, freqs in result_dict.items():
+        for freq, entry in freqs.items():
+            times = np.asarray(entry["time"], dtype=float)
+            keep = (times >= start) & (times < stop)
+            if not keep.any():
+                continue
+            restricted.setdefault(ufm, {})[freq] = {
+                field: np.asarray(v)[keep]
+                if np.ndim(v) == 1 and len(v) == len(times)
+                else v
+                for field, v in entry.items()
+            }
+    return restricted
+
+
+def compare_planets_by_epoch(
+    result_dict: dict, db_cals: dict[tuple[float, float], dict[str, float]], **kwargs
+) -> pd.DataFrame:
+    """
+    Compare the per planet norm_cals within each abscal epoch, where each
+    planet is normalized by the same database abscal (see compare_planets).
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see normalize_abscals.
+    db_cals : dict[tuple[float, float], dict[str, float]]
+        Epoch [start, stop) unix times -> database abscals, see read_db_cals.
+    **kwargs
+        Passed to planet_abscals.
+
+    Returns
+    -------
+    diffs : pd.DataFrame
+        compare_planets rows for every epoch with more than one planet in a band,
+        with the epoch start and stop dates as the first columns.
+    """
+    tables = []
+    for start, stop in list(db_cals):
+        epoch = restrict_time(result_dict, start, stop)
+        if not epoch:
+            continue
+        diffs = compare_planets(planet_abscals(epoch, **kwargs))
+        dates = [
+            # datetime, not pandas: open ended epochs stop past pandas' year 2262 limit
+            datetime.fromtimestamp(t, UTC).date() if np.isfinite(t) else None
+            for t in (start, stop)
+        ]
+        tables.append(diffs.assign(start=dates[0], stop=dates[1]))
+    return pd.concat(tables, ignore_index=True)[["start", "stop", *COMPARE_COLS]]

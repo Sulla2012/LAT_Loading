@@ -11,7 +11,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from latcom.utils.abscal_utils import compare_planets, norm_cal_df, null_test
+from latcom.utils.abscal_utils import (
+    block_bootstrap,
+    compare_planets,
+    group_passes,
+    norm_cal_df,
+    null_test,
+)
 from latcom.utils.common import BANDS
 
 # MF/UHF bands; LF (f030/f040) has too few obs for a per band plot
@@ -19,11 +25,13 @@ PLOT_BANDS = ("f090", "f150", "f220", "f280")
 # Axis name and unit of each per obs field; any other field is labelled by its key
 AXIS_LABELS = {
     "pwv": ("PWV", "mm"),
+    "pwv_los": ("PWV / sin(el)", "mm"),
     "el": ("Elevation", "deg"),
     "time": ("Date", None),
     "relcal": ("Relcal", None),
     "amp": ("Abscal amplitude", "pW"),
     "fit_amp": ("Beam fit amplitude", "pW"),
+    "pred_amp": ("Predicted planet amplitude", "pW"),
 }
 # Fields that take a few fixed values (e.g. scan elevations): medians are taken
 # per value instead of in equal-count bins
@@ -309,6 +317,139 @@ def plot_planet_abscals(
     fig.legend(loc="outside lower center", ncol=len(sources), frameon=False)
     ax.set_title("Per planet abscal (errors: block bootstrap over passes)")
     _save(fig, outdir, "planet_abscals")
+    return fig
+
+
+def _monthly_means(d: pd.DataFrame) -> pd.DataFrame:
+    """
+    Monthly mean norm_cal of one band and source, with a block bootstrap error
+    over planet passes (passes with more UFMs weigh more, as in the mean).
+
+    Parameters
+    ----------
+    d : pd.DataFrame
+        Rows of one band and source, see norm_cal_df with x_label "time".
+
+    Returns
+    -------
+    monthly : pd.DataFrame
+        Indexed by month, with columns value (mean norm_cal of the month's obs),
+        err (std of the means of pass resamples; NaN for one pass), npass and mid
+        (month midpoint).
+    """
+    rows = {}
+    for month, m in d.groupby(d.x.dt.tz_localize(None).dt.to_period("M")):
+        y, passes = m.norm_cal.to_numpy(), group_passes(m.time.to_numpy())
+        npass = int(passes.max() + 1)
+        boot = block_bootstrap(lambda idx, y=y: y[idx].mean(), passes, nboot=500)
+        err = np.std(boot) if npass > 1 else np.nan
+        rows[month] = {"value": y.mean(), "err": err, "npass": npass}
+    monthly = pd.DataFrame.from_dict(rows, orient="index")
+    monthly["mid"] = (
+        monthly.index.start_time
+        + (monthly.index.end_time - monthly.index.start_time) / 2
+    )
+    return monthly
+
+
+def plot_monthly_norm_cal(
+    result_dict: dict,
+    bands: tuple[str, ...] = PLOT_BANDS,
+    epoch_starts: Iterable[float] = (),
+    outdir: str | Path | None = None,
+) -> plt.Figure:
+    """
+    Plot norm_cal vs time, one panel per band: the obs faintly, and the monthly
+    mean of each planet with its error over passes (open markers: single pass
+    months, no error).
+
+    Parameters
+    ----------
+    result_dict : dict
+        Results by [ufm][freq] with norm_cal, see abscal_utils.normalize_abscals.
+    bands : tuple[str, ...], default PLOT_BANDS
+        Bands to plot, one panel each on a 2 column grid.
+    epoch_starts : Iterable[float], default ()
+        Unix times of abscal epoch starts to mark, e.g. the start times of
+        abscal_utils.read_db_cals.
+    outdir : str | Path | None, default None
+        If given, save norm_cal_monthly.png and .pdf there.
+
+    Returns
+    -------
+    fig : plt.Figure
+        The figure.
+    """
+    df = norm_cal_df(result_dict, "time")
+    epochs = pd.to_datetime(list(epoch_starts), unit="s", utc=True)
+    nrows = -(-len(bands) // 2)
+    fig, axes = plt.subplots(
+        nrows,
+        2,
+        figsize=(13, 4 * nrows),
+        sharex=True,
+        squeeze=False,
+        constrained_layout=True,
+    )
+    for ax, band in zip(axes.flat, bands):
+        d = df[df.band == band]
+        ax.axhline(1, color="0.6", lw=1, ls="--", zorder=1)
+        for t in epochs[(epochs >= df.x.min()) & (epochs <= df.x.max())]:
+            ax.axvline(t, color="0.4", lw=1, ls=":", zorder=1)
+        lims = []
+        for src, (color, marker) in SOURCE_STYLE.items():
+            s = d[d.source == src]
+            if s.empty:
+                continue
+            ax.scatter(
+                s.x, s.norm_cal, s=8, c=color, marker=marker, alpha=0.15, zorder=2
+            )
+            m = _monthly_means(s)
+            single = m.npass == 1
+            ax.errorbar(
+                m.mid[~single],
+                m.value[~single],
+                yerr=m.err[~single],
+                fmt=marker,
+                color=color,
+                mec="black",
+                mew=0.6,
+                ms=7,
+                capsize=3,
+                label=f"{src.capitalize()} monthly mean",
+                zorder=4,
+            )
+            ax.scatter(
+                m.mid[single], m.value[single], marker=marker, s=40,
+                facecolors="none", edgecolors=color, zorder=4,
+            )  # fmt: skip
+            lims += [m.value - m.err.fillna(0), m.value + m.err.fillna(0)]
+        if lims:
+            lo, hi = pd.concat(lims).min(), pd.concat(lims).max()
+            ax.set_ylim(min(lo, 1) - 0.05, max(hi, 1) + 0.05)
+        ax.set_title(band)
+        ax.grid(alpha=0.3, lw=0.5)
+    for ax in axes.flat[len(bands) :]:
+        ax.set_visible(False)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Abscal / epoch db abscal")
+    fig.autofmt_xdate()
+
+    legend = {}
+    for ax in axes.flat:
+        legend |= {lab: h for h, lab in zip(*ax.get_legend_handles_labels())}
+    fig.legend(
+        legend.values(),
+        legend.keys(),
+        loc="outside lower center",
+        ncol=len(legend),
+        frameon=False,
+    )
+    fig.suptitle(
+        "Normalized abscal by month (errors over passes; open: one pass; "
+        "dotted: epoch starts)"
+    )
+    _save(fig, outdir, "norm_cal_monthly")
     return fig
 
 
