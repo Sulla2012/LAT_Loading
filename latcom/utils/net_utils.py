@@ -166,7 +166,7 @@ def get_nets(
         # wnoise is relcal calibrated by the preprocessing (its "calibrate" step
         # with cal_array relcal.rel_factor), so only the abscal is applied
         net_mes = 1e6 / np.sqrt(2) * wnoise * cal
-        clean_nets = net_mes[net_mes > 50]
+        clean_nets = net_mes[np.isfinite(net_mes) & (net_mes > 50)]
         if clean_nets.size == 0:
             print(f"No valid NETs for {obs_id} {ufm} {band}")
             continue
