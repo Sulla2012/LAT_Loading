@@ -9,6 +9,7 @@ from collections.abc import Iterator
 import h5py
 import numpy as np
 import pandas as pd
+from scipy.interpolate import interp1d
 from sotodlib import core
 from sotodlib.core.axisman import AxisManager
 
@@ -57,6 +58,32 @@ def _iter_entries(net_dict: dict, freqs: list[str]) -> Iterator[tuple[str, str, 
                 yield freq, ufm, net_dict[ufm][freq]
 
 
+def _obs_pwvs(sub: dict, interp: interp1d) -> np.ndarray:
+    """
+    PWV of each obs of a result entry: the obs' own PWV as saved by nets.py
+    (see common.get_obs_pwv), falling back to the APEX interpolation where it is
+    missing (NaN, or outputs without a "pwv" field).
+
+    Parameters
+    ----------
+    sub : dict
+        Result entry, net_dict[ufm][freq], with an "obs" field.
+    interp : interp1d
+        APEX PWV interpolation in unix time, see common.pwv_interp.
+
+    Returns
+    -------
+    pwvs : np.ndarray
+        PWV [mm] of each obs.
+    """
+    pwvs = np.asarray(sub.get("pwv", np.full(len(sub["obs"]), np.nan)), dtype=float)
+    missing = ~np.isfinite(pwvs)
+    if missing.any():
+        t_obs = np.array([float(obs.split("_")[1]) for obs in sub["obs"]])
+        pwvs[missing] = interp(t_obs[missing])
+    return pwvs
+
+
 def _good_net(net: float, ndet: int) -> bool:
     """
     Whether a NET measurement is plausible; very large nets are not real.
@@ -85,6 +112,7 @@ def parse_dict(net_dict: dict, cmb: bool = False) -> pd.DataFrame:
     net_dict : dict
         Output of nets.py, organized by [ufm][freq]. Its abscal field is "cal"
         (adjusted abscal), or "raw_cal" in outputs from before nets.py used it.
+        PWVs are the obs' own, see _obs_pwvs.
     cmb : bool, default False
         Convert NETs to uK_CMB rather than uK_RJ.
 
@@ -93,16 +121,17 @@ def parse_dict(net_dict: dict, cmb: bool = False) -> pd.DataFrame:
     df : pd.DataFrame
         Dataframe of NETs, NEPs, yields, etc.
     """
-    pwv = pwv_interp()
+    interp = pwv_interp()
     rows = []
     for freq, ufm, sub in _iter_entries(net_dict, BANDS):
         conv = cmb_conv(freq) if cmb else 1
-        for net, obs, ndet, cal, el in zip(
+        for net, obs, ndet, cal, el, pwv in zip(
             sub["nets"],
             sub["obs"],
             sub["ndets"],
             sub.get("cal", sub.get("raw_cal")),
             sub["el"],
+            _obs_pwvs(sub, interp),
         ):
             if not _good_net(net, ndet):
                 continue
@@ -113,7 +142,7 @@ def parse_dict(net_dict: dict, cmb: bool = False) -> pd.DataFrame:
                     "nets": net * conv,
                     "obs": obs,
                     "ndets": ndet,
-                    "pwv": pwv(t_obs),
+                    "pwv": pwv,
                     "neps": net / cal * np.sqrt(2) * np.sqrt(ndet),
                     "cals": cal,
                     "el": el,
@@ -141,14 +170,18 @@ def parse_neps(net_dict: dict) -> pd.DataFrame:
     nep_df : pd.DataFrame
         Dataframe of per detector NEPs and NEIs.
     """
-    pwv = pwv_interp()
+    interp = pwv_interp()
     rows = []
     for freq, ufm, sub in _iter_entries(net_dict, ["f090", "f150", "f220", "f280"]):
-        for obs, ndet, el, neps, phicals in zip(
-            sub["obs"], sub["ndets"], sub["el"], sub["neps"], sub["phiconv"]
+        for obs, ndet, el, neps, phicals, cur_pwv in zip(
+            sub["obs"],
+            sub["ndets"],
+            sub["el"],
+            sub["neps"],
+            sub["phiconv"],
+            _obs_pwvs(sub, interp),
         ):
             t_obs = float(obs.split("_")[1])
-            cur_pwv = pwv(t_obs)
             for nep, phical in zip(neps, phicals):
                 rows.append(
                     {
@@ -176,19 +209,24 @@ def parse_yield(net_dict: dict) -> pd.DataFrame:
     ----------
     net_dict : dict
         Dictionary with results per obs of NETs/yields, etc.
-        Output of nets.py
+        Output of nets.py. PWVs are the obs' own, see _obs_pwvs.
 
     Returns
     -------
     df_yield : pd.DataFrame
         Pandas DF with yield information.
     """
-    pwv = pwv_interp()
+    interp = pwv_interp()
+    obs_pwv = {
+        obs: pwv
+        for _, _, sub in _iter_entries(net_dict, BANDS)
+        for obs, pwv in zip(sub["obs"], _obs_pwvs(sub, interp))
+    }
     rows = []
     obs_ids = set()
 
     def _row(label: str, obs: str, el: float, yld: float) -> dict:
-        cur_pwv = pwv(float(obs.split("_")[1]))
+        cur_pwv = obs_pwv[obs]
         return {
             "labels": label,
             "pwv": cur_pwv,

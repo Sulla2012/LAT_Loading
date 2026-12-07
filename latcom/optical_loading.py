@@ -47,6 +47,14 @@ def _make_parser() -> ap.ArgumentParser:
     )
     add_time_args(parser, start="2026-06-01", end="2026-12-01")
     parser.add_argument(
+        "--ufms",
+        "-u",
+        nargs="+",
+        default=None,
+        help="UFMs to process, e.g. ones without UXM measurements (default: every"
+        " UFM in UXM_dict). Their IVs can be compared without the dark parameters.",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help=f"Quick test: {DEBUG_NOBS} obs per UFM, saved under <outdir>/debug",
@@ -55,17 +63,17 @@ def _make_parser() -> ap.ArgumentParser:
 
 
 def main() -> None:
-    """Collect IV data for every UFM with UXM measurements and save one file per UFM."""
+    """Collect IV data for the requested UFMs (default: those with UXM measurements)
+    and save one file per UFM."""
     args = _make_parser().parse_args()
     if args.debug:
         args.outdir = os.path.join(args.outdir, "debug")
 
     ctx = core.Context(args.ctx)
-    ufms = [
-        ufm
-        for ufm, value in UXM_dict["low"].items()
-        if value is not None and ot_from_ufm(ufm) not in SKIP_OTS
+    candidates = args.ufms or [
+        ufm for ufm, value in UXM_dict["low"].items() if value is not None
     ]
+    ufms = [ufm for ufm in candidates if ot_from_ufm(ufm) not in SKIP_OTS]
     obs_lists = [
         ctx.obsdb.query(
             f"{args.end.timestamp()} > timestamp and timestamp > {args.start.timestamp()}"
